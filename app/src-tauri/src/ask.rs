@@ -9,7 +9,7 @@ pub fn system_prompt(user: &str, assistant: &str, glossary: &str) -> String {
     let mut t = format!(
         "You are {assistant}, a live desktop assistant. Answer briefly and directly from the provided senses \
 (screen text and image, camera frame, recent transcript, and files). If the senses do not contain the answer, say so.\n\n\
-Transcript lines are tagged 'Me' (the user's microphone) or 'Them' (system audio: all remote people mixed into one stream). \
+Transcript lines look like [HH:MM:SS Label] text (UTC clock times); the label is Me (the user's microphone), Them (system audio: all remote people mixed into one stream) or a speaker name. An earlier part of a long session may appear as a condensed summary. \
 Transcripts come from local speech recognition and may misspell names and terms; correct them from context and the glossary below. \
 When referring to remote people, use names visible on screen (participant tiles, captions, speaker highlight) when it is clear who spoke; \
 otherwise say Person 1, Person 2, and so on, or use whatever cue is available (for example 'the presenter'). Never guess a name."
@@ -39,6 +39,9 @@ pub struct Senses {
     pub ocr: Option<String>,
     pub screen_jpeg: Option<Vec<u8>>,
     pub camera_jpeg: Option<Vec<u8>>,
+    /// Stable session context (summary + older lines), cached; append-only between asks.
+    pub transcript_context: Option<String>,
+    /// Volatile newest lines.
     pub transcript: Option<String>,
     pub files: Option<String>,
     pub notes: Vec<String>,
@@ -66,8 +69,27 @@ fn image_block(jpeg: &[u8]) -> Value {
         "data": base64::engine::general_purpose::STANDARD.encode(jpeg)}})
 }
 
+/// Heuristic: the screenshot is dropped (OCR text alone is sent) when OCR returned more than
+/// `OCR_ENOUGH_CHARS` readable characters AND the question does not refer to visuals.
+pub const OCR_ENOUGH_CHARS: usize = 200;
+const VISUAL_WORDS: [&str; 14] = ["look", "see", "seeing", "chart", "image", "picture", "diagram", "colour", "color", "layout", "ui", "graph", "screenshot", "icon"];
+
+pub fn should_drop_image(question: &str, ocr: &str) -> bool {
+    let readable = ocr.chars().filter(|c| c.is_alphanumeric()).count();
+    if readable <= OCR_ENOUGH_CHARS {
+        return false;
+    }
+    let q = question.to_lowercase();
+    !q.split(|c: char| !c.is_alphanumeric()).any(|w| VISUAL_WORDS.contains(&w))
+}
+
+/// Order: system (breakpoint 1) -> session context (breakpoint 2) -> volatile senses -> question.
+/// Stable, append-only content first so repeat asks within 5 minutes hit the prompt cache.
 pub fn build_body(question: &str, s: &Senses) -> Value {
     let mut c: Vec<Value> = vec![];
+    if let Some(ctx) = &s.transcript_context {
+        c.push(json!({"type":"text","text":ctx,"cache_control":{"type":"ephemeral"}}));
+    }
     if let Some(ocr) = &s.ocr {
         c.push(json!({"type":"text","text":format!("[Screen text via OCR, window: {}]\n{}", s.screen_title.clone().unwrap_or_default(), ocr)}));
     }
@@ -80,7 +102,7 @@ pub fn build_body(question: &str, s: &Senses) -> Value {
         c.push(image_block(j));
     }
     if let Some(t) = &s.transcript {
-        c.push(json!({"type":"text","text":format!("[Transcript, last ~2 min]\n{t}")}));
+        c.push(json!({"type":"text","text":t}));
     }
     if let Some(f) = &s.files {
         c.push(json!({"type":"text","text":format!("[Files]\n{f}")}));
@@ -168,5 +190,44 @@ mod tests {
         assert!(sys.contains("Ankit") && sys.contains("Foo, Bar") && sys.contains("Person 1"));
         let c = b["messages"][0]["content"].as_array().unwrap();
         assert!(c.last().unwrap()["text"].as_str().unwrap().starts_with("Question:"));
+    }
+    #[test]
+    fn breakpoints_and_order() {
+        let s = Senses { ocr: Some("x".into()), transcript_context: Some("[Session transcript]\n[10:00:00 Them] old".into()), transcript: Some("[Recent]\n[10:05:00 Me] new".into()), files: Some("f".into()), ..Default::default() };
+        let b = build_body("q?", &s);
+        let c = b["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(c[0]["cache_control"]["type"], "ephemeral"); // session context first, with breakpoint
+        assert!(c[1..].iter().all(|x| x.get("cache_control").is_none()));
+        let n = b.to_string().matches("cache_control").count();
+        assert_eq!(n, 2); // system + session context (max 4)
+        assert!(c[0]["text"].as_str().unwrap().contains("old"));
+        // without session context only the system breakpoint remains
+        let b2 = build_body("q?", &Senses::default());
+        assert_eq!(b2.to_string().matches("cache_control").count(), 1);
+    }
+    #[test]
+    fn consecutive_builds_share_prefix() {
+        use crate::condense::*;
+        let mut lines: Vec<RLine> = (0..8).map(|i| RLine { wall: 1000 + i * 20, label: "Them".into(), text: format!("t{i}") }).collect();
+        let mk = |lines: &[RLine], now| {
+            let (ctx, vol) = split_context("sum", lines, now);
+            build_body("q", &Senses { transcript_context: ctx, transcript: vol, ..Default::default() })
+        };
+        let a = mk(&lines, 1200);
+        lines.push(RLine { wall: 1205, label: "Me".into(), text: "new".into() });
+        let b = mk(&lines, 1210);
+        assert_eq!(a["system"], b["system"]);
+        let (ta, tb) = (a["messages"][0]["content"][0]["text"].as_str().unwrap(), b["messages"][0]["content"][0]["text"].as_str().unwrap());
+        assert!(tb.starts_with(ta));
+    }
+    #[test]
+    fn image_drop_heuristic() {
+        let long = "word ".repeat(80); // 320 readable chars
+        assert!(should_drop_image("summarize this page", &long));
+        assert!(!should_drop_image("what colour is the button", &long));
+        assert!(!should_drop_image("Look at this", &long));
+        assert!(!should_drop_image("explain the UI", &long));
+        assert!(!should_drop_image("summarize this page", "short text")); // OCR too thin
+        assert!(should_drop_image("what does the guidance say", &long)); // 'guidance' is not 'ui'
     }
 }

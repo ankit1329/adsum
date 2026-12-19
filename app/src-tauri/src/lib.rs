@@ -1,10 +1,15 @@
 mod ask;
 mod audio;
+mod condense;
+mod diag;
 mod engine;
 mod models;
 mod tiering;
 mod usage;
 mod files;
+mod guard;
+mod screentext;
+mod winfile;
 mod meeting;
 mod orb;
 mod selftest;
@@ -37,6 +42,8 @@ struct Flags {
 
 struct Line {
     at: Instant,
+    wall: u64,
+    seq: u64,
     who: &'static str,
     text: String,
     speaker: Option<String>,
@@ -56,6 +63,8 @@ pub(crate) struct AppState {
     last_hash: Mutex<Option<u64>>,
     files: Mutex<Vec<files::FileItem>>,
     last_answer: Mutex<(String, String)>,
+    /// Running Haiku summary of the condensed (discarded) oldest transcript lines.
+    summary: Mutex<String>,
 }
 type St<'a> = State<'a, Arc<AppState>>;
 
@@ -112,6 +121,7 @@ fn release_stt(app: &AppHandle, st: &Arc<AppState>) {
         }
         st.mic_meter.set(None);
         st.sys_meter.set(None);
+        diag::event("stt_unload", json!({"private_mb": diag::private_mb()}));
         *st.stt_status.lock() = "STT idle (loads when audio is on)".into();
         orb::trim_memory();
         emit_state(app, st);
@@ -127,11 +137,16 @@ fn start_audio(app: &AppHandle, st: &Arc<AppState>, who: &'static str) -> Result
     let meter = if who == "Me" { st.mic_meter.clone() } else { st.sys_meter.clone() };
     stt::spawn_segmenter_timed(who, rx, st.slot.clone(), meter, move |who, text, seg_start, seg_end| {
         let speaker = if who == "Them" { meeting::label_for(seg_start, seg_end) } else { None };
+        diag::content("transcript", json!({"who": who, "speaker": speaker, "text": text, "dur_s": seg_end.duration_since(seg_start).as_secs_f32(), "tier": tier_id(&st2), "model": st2.slot.lock().as_ref().map(|s| s.model_name.clone())}));
         let _ = app2.emit("transcript", json!({"who": who, "text": text, "speaker": speaker}));
         let mut t = st2.transcript.lock();
-        t.push(Line { at: Instant::now(), who, text, speaker });
-        // self-cleaning: drop anything older than 10 minutes
-        t.retain(|l| l.at.elapsed() < Duration::from_secs(600));
+        t.push(Line { at: Instant::now(), wall: condense::wall_now(), seq: condense::next_seq(), who, text, speaker });
+        // self-cleaning: the background condenser replaces old lines with a summary; this is the hard cap
+        let chars: Vec<usize> = t.iter().map(|l| l.text.len() + 24).collect();
+        let n = condense::cap_drop(&chars);
+        if n > 0 {
+            t.drain(..n);
+        }
     });
     audio::start(ch, who == "Them", Some(tx))?;
     if who == "Them" {
@@ -142,6 +157,15 @@ fn start_audio(app: &AppHandle, st: &Arc<AppState>, who: &'static str) -> Result
 }
 
 fn apply_sense(app: &AppHandle, st: &Arc<AppState>, name: &str, on: bool) -> Result<(), String> {
+    diag::event("sense", json!({"name": name, "on": on}));
+    let r = apply_sense_inner(app, st, name, on);
+    if let Err(e) = &r {
+        diag::event("sense_error", json!({"name": name, "on": on, "err": e}));
+    }
+    r
+}
+
+fn apply_sense_inner(app: &AppHandle, st: &Arc<AppState>, name: &str, on: bool) -> Result<(), String> {
     if !matches!(name, "mic" | "sys" | "screen" | "camera" | "files") {
         return Err(format!("unknown sense {name}"));
     }
@@ -177,6 +201,7 @@ fn apply_sense(app: &AppHandle, st: &Arc<AppState>, name: &str, on: bool) -> Res
 }
 
 pub(crate) fn pause_all(app: &AppHandle, st: &Arc<AppState>) {
+    diag::event("pause_all", json!({}));
     st.mic.stop();
     st.sys.stop();
     meeting::stop();
@@ -193,6 +218,7 @@ pub fn toggle_panel(app: &AppHandle) {
             let _ = p.destroy();
             return;
         }
+        diag::event("panel_open", json!({}));
         let Ok(p) = WebviewWindowBuilder::new(&app, "panel", WebviewUrl::App("panel.html".into()))
             .title("Adsum panel")
             .inner_size(380.0, 560.0)
@@ -241,7 +267,16 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
                 let v: String = value.as_str().ok_or("assistant_name must be a string")?.trim().chars().take(100).collect();
                 s.assistant_name = if v.is_empty() { "Adsum".into() } else { v };
             }
+            "block_list" => s.block_list = value.as_str().ok_or("block_list must be a string")?.chars().take(4000).collect(),
             "glossary" => s.glossary = value.as_str().ok_or("glossary must be a string")?.chars().take(4000).collect(),
+            "debug" | "debug_content" | "developer" => {
+                let v = value.as_bool().ok_or("must be a bool")?;
+                match key.as_str() {
+                    "debug" => s.debug = v,
+                    "debug_content" => s.debug_content = v,
+                    _ => s.developer = v,
+                }
+            }
             "budget_usd" => {
                 let v = value.as_f64().ok_or("budget_usd must be a number")?;
                 if !(1.0..=10000.0).contains(&v) {
@@ -255,6 +290,13 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
     }
     if key == "tier" {
         engine::apply_tier_setting(&Some(app.clone()), &st);
+    }
+    if matches!(key.as_str(), "debug" | "debug_content" | "developer") {
+        let (d, c, v) = {
+            let s = st.settings.lock();
+            (s.debug, s.debug_content, s.developer)
+        };
+        diag::apply(d, c, v);
     }
     emit_state(&app, &st);
     Ok(())
@@ -318,7 +360,17 @@ fn clear_files(st: St) {
 }
 
 #[tauri::command]
-fn peek() -> Result<serde_json::Value, String> {
+fn peek(app: AppHandle, st: St) -> Result<serde_json::Value, String> {
+    if !st.flags.lock().screen {
+        return Err("screen sense is off".into());
+    }
+    let list = st.settings.lock().block_list.clone();
+    if let Ok(w) = vision::pick_window() {
+        if guard::is_blocked(&list, w.app_name(), w.title()) {
+            let _ = app.emit("blocked", json!({"what": "Blocked app"}));
+            return Err("Blocked app".into());
+        }
+    }
     let f = vision::grab()?;
     Ok(json!({
         "title": f.title, "app": f.app, "orig": f.orig, "reduced": f.reduced, "jpeg_bytes": f.jpeg.len(),
@@ -334,23 +386,8 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
     let flags = *st.flags.lock();
     let mut s = ask::Senses::default();
     if flags.screen {
-        match vision::grab() {
-            Ok(f) => {
-                let mut lh = st.last_hash.lock();
-                let unchanged = lh.map(|h| vision::hash_distance(h, f.hash) <= 2).unwrap_or(false);
-                *lh = Some(f.hash);
-                s.screen_title = Some(f.title.clone());
-                s.ocr = Some(f.ocr.clone());
-                if unchanged {
-                    s.notes.push("screen unchanged since last ask: image skipped, OCR text kept".into());
-                } else {
-                    s.notes.push(format!("screen image {}x{} -> {}x{}, {} KB, ~{} tok", f.orig.0, f.orig.1, f.reduced.0, f.reduced.1, f.jpeg.len() / 1024, f.est_tokens()));
-                    s.screen_jpeg = Some(f.jpeg);
-                }
-                s.notes.push(format!("OCR {} chars in {} ms", f.ocr.len(), f.ocr_ms));
-            }
-            Err(e) => s.notes.push(format!("screen unavailable: {e}")),
-        }
+        let block_list = st.settings.lock().block_list.clone();
+        screentext::gather(&app, &block_list, &st.last_hash, &question, &mut s);
     }
     if flags.camera {
         if let Some(b) = camera_jpeg_b64 {
@@ -366,19 +403,20 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
         if let Some(n) = note {
             s.notes.push(n);
         }
-        let t = st.transcript.lock();
-        let mut txt: Vec<String> = t
+        let t = st.transcript.lock(); // lock order: transcript, then summary
+        let lines: Vec<condense::RLine> = t
             .iter()
-            .filter(|l| l.at.elapsed() < Duration::from_secs(120))
             .filter(|l| !(l.at.elapsed() < Duration::from_secs(30) && re.iter().any(|(w, _)| *w == l.who)))
-            .map(|l| format!("[{} {}s ago] {}", l.speaker.as_deref().unwrap_or(l.who), l.at.elapsed().as_secs(), l.text))
+            .map(|l| condense::RLine { wall: l.wall, label: l.speaker.clone().unwrap_or_else(|| l.who.to_string()), text: l.text.clone() })
             .collect();
+        let (ctx, mut vol) = condense::split_context(&st.summary.lock(), &lines, condense::wall_now());
         for (w, text) in &re {
-            txt.push(format!("[{w}, last 30s, accurate re-check] {text}"));
+            vol = Some(format!("{}\n[{w}, last 30s, accurate re-check] {text}", vol.unwrap_or_else(|| "[Recent transcript]".into())));
         }
-        if !txt.is_empty() {
-            s.notes.push(format!("transcript {} lines", txt.len()));
-            s.transcript = Some(txt.join("\n"));
+        if ctx.is_some() || vol.is_some() {
+            s.notes.push(format!("transcript {} lines{}", lines.len(), if ctx.is_some() { " (cached context)" } else { "" }));
+            s.transcript_context = ctx;
+            s.transcript = vol;
         }
     }
     if flags.files {
@@ -398,7 +436,10 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
                     None => out += "(binary or unsupported type: metadata only)\n",
                 }
             }
-            s.files = Some(out);
+            s.files = Some(match s.files.take() {
+                Some(on_screen) => on_screen + &out,
+                None => out,
+            });
         }
     }
     {
@@ -447,6 +488,7 @@ pub(crate) fn new_state() -> Arc<AppState> {
         last_hash: Mutex::new(None),
         files: Mutex::new(vec![]),
         last_answer: Mutex::new((String::new(), String::new())),
+        summary: Mutex::new(String::new()),
     })
 }
 
@@ -455,11 +497,20 @@ pub fn run() {
         meeting::probe_once();
         return;
     }
+    if std::env::args().any(|a| a == "--screen-probe") {
+        screentext::probe();
+        return;
+    }
     if std::env::args().any(|a| a == "--selftest") {
         selftest::run();
         return;
     }
+    diag::init();
     let state = new_state();
+    {
+        let s = state.settings.lock();
+        diag::apply(s.debug, s.debug_content, s.developer);
+    }
     tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -468,8 +519,10 @@ pub fn run() {
                         return;
                     }
                     if sc.matches(Modifiers::CONTROL | Modifiers::ALT, Code::Space) {
+                        diag::event("hotkey", json!({"key": "ctrl+alt+space"}));
                         toggle_panel(app);
                     } else if sc.matches(Modifiers::CONTROL | Modifiers::ALT, Code::KeyP) {
+                        diag::event("hotkey", json!({"key": "ctrl+alt+p"}));
                         let st = app.state::<Arc<AppState>>().inner().clone();
                         pause_all(app, &st);
                     }
@@ -478,7 +531,8 @@ pub fn run() {
         )
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
-            set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask
+            set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask,
+            diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export
         ])
         .setup(move |app| {
             let h = app.handle().clone();
@@ -509,6 +563,7 @@ pub fn run() {
                 })
                 .build(app)?;
             orb::start(h.clone(), "idle");
+            condense::spawn(state.clone());
             // levels at ~10 Hz
             let (h3, st4) = (h.clone(), state.clone());
             std::thread::spawn(move || loop {
@@ -523,6 +578,7 @@ pub fn run() {
         .on_window_event(|w, ev| {
             // camera is held by the panel webview: closing the panel releases it
             if w.label() == "panel" && matches!(ev, WindowEvent::Destroyed) {
+                diag::event("panel_close", json!({}));
                 let app = w.app_handle().clone();
                 let st = app.state::<Arc<AppState>>().inner().clone();
                 orb::trim_memory();
@@ -535,6 +591,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Adsum")
         .run(|_app, ev| {
+            if let RunEvent::Exit = ev {
+                diag::shutdown();
+            }
             // no windows exist while the panel is closed: keep running
             if let RunEvent::ExitRequested { api, code, .. } = ev {
                 if code.is_none() {

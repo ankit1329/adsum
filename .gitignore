@@ -6,3 +6,6 @@ dist
 .models/
 app/src-tauri/target-dev/
 app/src-tauri/target-meet/
+app/src-tauri/target-cost/
+app/src-tauri/target-screen/
+app/src-tauri/target-diag/

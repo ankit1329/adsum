@@ -305,11 +305,20 @@ pub fn spawn_segmenter_timed(
                     let end = std::time::Instant::now();
                     let start = end.checked_sub(std::time::Duration::from_secs_f32(seg.len() as f32 / 16_000.0)).unwrap_or(end);
                     let cur = slot.lock().clone();
+                    let dur = seg.len() as f32 / 16_000.0;
+                    if crate::diag::dev_on() {
+                        crate::diag::dev_blob(&format!("audio-{who}"), "wav", &crate::diag::wav16(seg));
+                    }
                     if let Some(stt) = cur {
+                        let t0 = std::time::Instant::now();
                         let t = stt.transcribe(seg);
+                        let secs = t0.elapsed().as_secs_f32();
+                        crate::diag::event("seg", serde_json::json!({"who": who, "dur_s": (dur * 100.0).round() / 100.0, "stt_ms": (secs * 1000.0).round(), "rtf": ((secs / dur.max(0.01)) * 1000.0).round() / 1000.0, "chars": t.chars().count(), "model": stt.model_name}));
                         if !t.is_empty() {
                             on_line(who, t, start, end);
                         }
+                    } else {
+                        crate::diag::event("seg_skipped", serde_json::json!({"who": who, "dur_s": dur, "why": "no model loaded"}));
                     }
                 }
                 seg.clear();
@@ -325,9 +334,13 @@ pub fn spawn_segmenter_timed(
                     if tick % 10 == 0 {
                         meter.set(snr.db());
                     }
+                    if tick % 333 == 0 {
+                        crate::diag::event("snr", serde_json::json!({"who": who, "db": snr.db().map(|v| (v * 10.0).round() / 10.0), "noise_floor": (noise * 10000.0).round() / 10000.0}));
+                    }
                     if rms > thr {
                         if !in_speech {
                             in_speech = true;
+                            crate::diag::event("vad_start", serde_json::json!({"who": who}));
                             for p in preroll.drain(..) {
                                 seg.extend(p);
                             }

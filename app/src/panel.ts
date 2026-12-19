@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import "./diagpanel";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 type Flags = { mic: boolean; sys: boolean; screen: boolean; camera: boolean; files: boolean };
@@ -204,4 +205,15 @@ listen<Speaking>("speaking", (e) => {
   const p = e.payload;
   spk.style.display = p.active ? "block" : "none";
   spk.textContent = p.active ? `Speaking: ${p.name ?? "-"}${p.presenter ? `  |  Presenting: ${p.presenter}` : ""}` : "";
+});
+
+// app block list (privacy) + brief "Blocked app" notice
+invoke<{ settings: { block_list: string } }>("get_state").then((s) => {
+  $<HTMLTextAreaElement>("blocklist").value = s.settings.block_list;
+});
+$("blocklist").addEventListener("change", (e) => invoke("set_setting", { key: "block_list", value: (e.target as HTMLTextAreaElement).value }).catch((err) => alert(String(err))));
+listen("blocked", () => {
+  const b = $("blockedmsg");
+  b.style.display = "block";
+  setTimeout(() => (b.style.display = "none"), 3000);
 });

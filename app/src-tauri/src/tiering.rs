@@ -67,10 +67,18 @@ pub struct Settings {
     pub glossary: String,
     /// monthly API spend limit in USD; asks stop once this month's spend reaches it
     pub budget_usd: f64,
+    /// apps / window-title patterns Adsum never reads (one per line)
+    pub block_list: String,
+    /// diagnostics: metadata logging (off by default)
+    pub debug: bool,
+    /// diagnostics: also log transcripts, questions and answers (needs debug)
+    pub debug_content: bool,
+    /// diagnostics: developer capture (raw audio, frames, texts, requests); implies the other two
+    pub developer: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD }
+        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false }
     }
 }
 impl Settings {

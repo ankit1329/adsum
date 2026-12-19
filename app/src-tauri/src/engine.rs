@@ -97,9 +97,13 @@ fn load_into_slot(app: &App, st: &Arc<AppState>, path: std::path::PathBuf, tier:
             drop(old);
             st.eng.lock().current = tier;
             eprintln!("[stt] loaded {name} in {secs:.2}s{}", if had_old { " (replaced previous)" } else { "" });
+            crate::diag::event("stt_load", serde_json::json!({"model": name, "tier": tier.map(|t| t.id()), "load_s": (secs * 100.0).round() / 100.0, "replaced": had_old, "private_mb": crate::diag::private_mb()}));
             set_status(app, st, format!("STT: {name}"));
         }
-        Err(e) => set_status(app, st, format!("STT load failed: {e}")),
+        Err(e) => {
+            crate::diag::event("stt_load_failed", serde_json::json!({"path": path.file_name().map(|n| n.to_string_lossy().into_owned()), "err": e}));
+            set_status(app, st, format!("STT load failed: {e}"))
+        }
     }
     st.eng.lock().switching = false;
     orb::trim_memory();
@@ -141,6 +145,9 @@ fn start_download(app: &App, st: &Arc<AppState>, tier: Tier) {
         set_status(&app, &st, format!("Downloading {} model...", tier.id()));
         let r = models::download(tier, &dir, &|stage, done, total| {
             let pct = (done * 100 / total.max(1)).min(100);
+            if pct % 10 == 0 {
+                crate::diag::event_throttled(&format!("model_dl_{}", tier.id()), serde_json::json!({"tier": tier.id(), "stage": stage, "pct": pct, "done_mb": done / 1_000_000, "total_mb": total / 1_000_000}), 1500);
+            }
             let msg = if stage == "download" {
                 format!("Downloading {} model {pct}% ({}/{} MB)", tier.id(), done / 1_000_000, total / 1_000_000)
             } else {
@@ -152,6 +159,7 @@ fn start_download(app: &App, st: &Arc<AppState>, tier: Tier) {
         match r {
             Ok(_) => {
                 eprintln!("[models] {} downloaded+extracted in {:.1}s", tier.id(), t0.elapsed().as_secs_f32());
+                crate::diag::event("model_downloaded", serde_json::json!({"tier": tier.id(), "secs": t0.elapsed().as_secs_f32()}));
                 if audio_on(&st) && want_tier(&st) == tier {
                     switch_to(&app, &st, tier);
                 } else {
@@ -160,6 +168,7 @@ fn start_download(app: &App, st: &Arc<AppState>, tier: Tier) {
             }
             Err(e) => {
                 eprintln!("[models] {} download failed: {e}", tier.id());
+                crate::diag::event("model_download_failed", serde_json::json!({"tier": tier.id(), "err": e.to_string(), "secs": t0.elapsed().as_secs_f32()}));
                 let cur = current_status(&st);
                 let msg = if st.slot.lock().is_some() { format!("{cur} ({} download failed: {e})", tier.id()) } else { format!("Model download failed: {e}") };
                 set_status(&app, &st, msg);
@@ -205,6 +214,7 @@ pub(crate) fn ensure_monitor(app: &App, st: &Arc<AppState>) {
             }
             if let Some(t) = pol.step(Instant::now(), cur, snr) {
                 eprintln!("[tier] policy -> {} (worst SNR {:.1} dB)", t.id(), snr.unwrap_or(0.0));
+                crate::diag::event("tier_switch", serde_json::json!({"from": cur.id(), "to": t.id(), "snr_db": snr, "reason": "auto policy"}));
                 st.eng.lock().desired = Some(t);
                 change_tier(&app, &st, t);
             }
@@ -225,7 +235,10 @@ pub(crate) fn apply_tier_setting(app: &App, st: &Arc<AppState>) {
     let cur = st.eng.lock().current;
     let pin = st.settings.lock().pin();
     match pin {
-        Some(t) if cur != Some(t) => change_tier(app, st, t),
+        Some(t) if cur != Some(t) => {
+            crate::diag::event("tier_switch", serde_json::json!({"from": cur.map(|c| c.id()), "to": t.id(), "reason": "pinned in settings"}));
+            change_tier(app, st, t)
+        }
         None if cur == Some(Tier::Parakeet) => {
             st.eng.lock().desired = Some(Tier::Tiny);
             change_tier(app, st, Tier::Tiny);
@@ -278,8 +291,12 @@ pub(crate) fn recheck(app: &App, st: &Arc<AppState>) -> (Vec<(&'static str, Stri
             orb::trim_memory();
             let total = t.elapsed().as_secs_f32();
             eprintln!("[recheck] +{total:.2}s (load {load:.2}s, decode {dec:.2}s, {} ch)", wins.len());
+            crate::diag::event("recheck", serde_json::json!({"total_s": total, "load_s": load, "decode_s": dec, "channels": wins.len(), "private_mb": crate::diag::private_mb()}));
             (out, Some(format!("re-check +{total:.1}s (load {load:.1}s, decode {dec:.1}s)")))
         }
-        Err(e) => (vec![], Some(format!("re-check failed: {e}"))),
+        Err(e) => {
+            crate::diag::event("recheck_failed", serde_json::json!({"err": e}));
+            (vec![], Some(format!("re-check failed: {e}")))
+        }
     }
 }

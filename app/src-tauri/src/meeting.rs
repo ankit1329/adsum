@@ -402,27 +402,18 @@ fn alive(gen: u64) -> bool {
     RUNNING.load(Ordering::Relaxed) && GEN.load(Ordering::Relaxed) == gen
 }
 
+/// Meeting diagnostics go through diag (callers already truncate and never pass chat text). Messages that carry
+/// people's names, captions or window titles are content: they are written only with "Include content" on;
+/// the metadata log gets just the kind and the message length.
 fn log(kind: &str, msg: &str) {
-    let mut g = sh().lock();
-    if let Some(f) = g.log.as_mut() {
-        use std::io::Write;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let s = now.as_secs() % 86400;
-        let _ = writeln!(f, "{:02}:{:02}:{:02}.{:03}Z {kind} {msg}", s / 3600, s / 60 % 60, s % 60, now.subsec_millis());
-    }
-}
-
-/// Delete diagnostics logs older than 7 days.
-fn cleanup_logs() {
-    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else { return };
-    for e in rd.flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with("adsum-meeting-") && n.ends_with(".log") {
-            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(false, |a| a > Duration::from_secs(7 * 86400));
-            if old {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
+    let has_names = kind.starts_with("cue:") || matches!(kind, "hint" | "hint-gone" | "glow" | "window");
+    if has_names {
+        crate::diag::event("meeting", json!({"k": kind, "len": msg.chars().count()}));
+        crate::diag::content("meeting", json!({"k": kind, "msg": msg}));
+    } else if kind == "poll" {
+        crate::diag::event_throttled("meeting", json!({"k": kind, "msg": msg}), 10_000);
+    } else {
+        crate::diag::event("meeting", json!({"k": kind, "msg": msg}));
     }
 }
 
@@ -432,17 +423,12 @@ pub fn start(app: &AppHandle) {
         return;
     }
     let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    cleanup_logs();
     {
         let mut g = sh().lock();
         g.cfg = load_cfg();
         g.app = Some(app.clone());
         g.tl.clear();
         g.log = None;
-        if g.cfg.log {
-            let p = std::env::temp_dir().join(format!("adsum-meeting-{}.log", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()));
-            g.log = std::fs::File::create(p).ok();
-        }
     }
     log("start", "meeting watcher on (waiting for a TeamsWebView window)");
     let _ = std::thread::Builder::new().name("meeting".into()).spawn(move || worker(gen));

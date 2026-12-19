@@ -149,6 +149,21 @@ unsafe fn draw(h: HWND, name: &str) {
                 d[2] = (s[0] as u32 * a / 255) as u8;
                 d[3] = s[3];
             }
+            if crate::diag::dev_on() {
+                // developer capture is on: red dot with a white ring, top right
+                let (cx, cy, r) = (w as f32 * 0.8, hh as f32 * 0.2, w as f32 * 0.17);
+                for y in 0..hh {
+                    for x in 0..w {
+                        let d = (((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)) as f32).sqrt();
+                        let px = &mut dst[((y * w + x) * 4) as usize..][..4];
+                        if d <= r * 0.72 {
+                            px.copy_from_slice(&[0x2a, 0x2a, 0xe0, 0xff]); // BGRA red
+                        } else if d <= r {
+                            px.copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+                        }
+                    }
+                }
+            }
             let old = SelectObject(mem, bmp);
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let sz = SIZE { cx: w, cy: hh };
@@ -215,6 +230,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if let Ok(m) = CreatePopupMenu() {
                 let _ = AppendMenuW(m, MF_STRING, 1, w!("Show panel"));
                 let _ = AppendMenuW(m, MF_STRING, 2, w!("Pause all"));
+                let _ = AppendMenuW(m, MF_STRING, 4, w!("Export diagnostics..."));
                 let _ = AppendMenuW(m, MF_STRING, 3, w!("Quit"));
                 let (cx, cy) = cursor();
                 let _ = SetForegroundWindow(h);
@@ -228,6 +244,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             crate::pause_all(app, &st);
                         }
                         3 => app.exit(0),
+                        4 => crate::diag::open_export(app),
                         _ => {}
                     }
                 }

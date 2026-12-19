@@ -109,6 +109,7 @@ where
     f32: FromSample<T>,
 {
     let n = cfg.channels as usize;
+    let ch2 = ch.clone();
     let mut rs = Resampler::new(cfg.sample_rate.0);
     let mut mono: Vec<f32> = Vec::new();
     let mut out: Vec<f32> = Vec::new();
@@ -127,7 +128,13 @@ where
                 let _ = tx.send(out.clone());
             }
         },
-        |e| eprintln!("audio stream error: {e}"),
+        {
+            let name = ch2.name;
+            move |e| {
+                eprintln!("audio stream error: {e}");
+                crate::diag::event_throttled("audio_error", serde_json::json!({"channel": name, "err": e.to_string()}), 5000);
+            }
+        },
         None,
     )
     .map_err(|e| e.to_string())
@@ -158,6 +165,7 @@ pub fn start(ch: Arc<Channel>, loopback: bool, seg: Option<Sender<Vec<f32>>>) ->
                     (d, c)
                 };
                 let sc: cpal::StreamConfig = cfg.clone().into();
+                crate::diag::event("audio_device", serde_json::json!({"channel": ch2.name, "loopback": loopback, "device": dev.name().unwrap_or_default(), "rate": sc.sample_rate.0, "channels": sc.channels, "format": format!("{:?}", cfg.sample_format())}));
                 let st = match cfg.sample_format() {
                     cpal::SampleFormat::F32 => build::<f32>(&dev, &sc, ch2.clone(), seg),
                     cpal::SampleFormat::I16 => build::<i16>(&dev, &sc, ch2.clone(), seg),
@@ -172,8 +180,10 @@ pub fn start(ch: Arc<Channel>, loopback: bool, seg: Option<Sender<Vec<f32>>>) ->
                     let _ = ready_tx.send(Ok(()));
                     let _ = stop_rx.recv(); // blocks until stop() or channel dropped
                     drop(stream);
+                    crate::diag::event("audio_stopped", serde_json::json!({"channel": ch2.name}));
                 }
                 Err(e) => {
+                    crate::diag::event("audio_start_failed", serde_json::json!({"channel": ch2.name, "err": e}));
                     let _ = ready_tx.send(Err(e));
                 }
             }

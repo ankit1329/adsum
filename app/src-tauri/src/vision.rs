@@ -24,7 +24,7 @@ impl Frame {
 }
 
 /// Topmost visible, non-minimised, titled window that is not ours.
-fn pick_window() -> Result<xcap::Window, String> {
+pub fn pick_window() -> Result<xcap::Window, String> {
     let me = std::process::id();
     xcap::Window::all()
         .map_err(|e| e.to_string())?

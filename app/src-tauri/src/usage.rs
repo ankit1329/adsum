@@ -17,7 +17,19 @@ struct Day {
 
 /// Sonnet 5.5: $2/MTok in, $10/MTok out, cache read $0.10, cache write 1.25x input.
 pub fn cost(input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
-    (input as f64 * 2.0 + output as f64 * 10.0 + cache_read as f64 * 0.10 + cache_write as f64 * 2.5) / 1e6
+    cost_model("claude-sonnet-5-5", input, output, cache_read, cache_write)
+}
+
+/// Per-model USD prices per MTok. Cache write = 1.25x input (5-minute TTL).
+/// Haiku 5.5: $0.10 in, $0.50 out. Unknown models are billed at Sonnet rates (conservative).
+pub fn prices(model: &str) -> (f64, f64, f64) {
+    // (input, output, cache read) per MTok; Sonnet 5.5 cache read is 0.05x input, Haiku 5.5 is 0.1x input
+    if model.contains("haiku") { (0.10, 0.50, 0.01) } else { (2.0, 10.0, 0.10) }
+}
+
+pub fn cost_model(model: &str, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
+    let (pi, po, pr) = prices(model);
+    (input as f64 * pi + output as f64 * po + cache_read as f64 * pr + cache_write as f64 * pi * 1.25) / 1e6
 }
 
 /// Civil date (UTC) from unix days.
@@ -46,22 +58,27 @@ fn load() -> BTreeMap<String, Day> {
     path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn add(m: &mut BTreeMap<String, Day>, today: i64, i: u64, o: u64, cr: u64, cw: u64) {
+fn add(m: &mut BTreeMap<String, Day>, today: i64, model: &str, i: u64, o: u64, cr: u64, cw: u64) {
     let d = m.entry(key(today)).or_default();
     d.input += i;
     d.output += o;
     d.cache_read += cr;
     d.cache_write += cw;
-    d.usd += cost(i, o, cr, cw);
+    d.usd += cost_model(model, i, o, cr, cw);
     let cutoff = key(today - 62);
     m.retain(|k, _| *k >= cutoff);
 }
 
 /// `input` is uncached input tokens as reported by the API.
 pub fn record(input: u64, output: u64, cache_read: u64, cache_write: u64) {
+    record_model("claude-sonnet-5-5", input, output, cache_read, cache_write)
+}
+
+/// Record one API call of any model with that model's prices.
+pub fn record_model(model: &str, input: u64, output: u64, cache_read: u64, cache_write: u64) {
     let Some(p) = path() else { return };
     let mut m = load();
-    add(&mut m, today_days(), input, output, cache_read, cache_write);
+    add(&mut m, today_days(), model, input, output, cache_read, cache_write);
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -102,10 +119,21 @@ mod tests {
         assert_eq!(key(0), "1970-01-01");
         assert_eq!(key(20441), "2025-12-19");
         let mut m = BTreeMap::new();
-        add(&mut m, 20000, 1, 1, 0, 0);
-        add(&mut m, 20100, 1_000_000, 0, 0, 0);
+        add(&mut m, 20000, "claude-sonnet-5-5", 1, 1, 0, 0);
+        add(&mut m, 20100, "claude-sonnet-5-5", 1_000_000, 0, 0, 0);
         assert_eq!(m.len(), 1);
         let c = cost(1_000_000, 1_000_000, 1_000_000, 1_000_000);
         assert!((c - 14.6).abs() < 1e-9);
+    }
+    #[test]
+    fn per_model_pricing() {
+        let h = cost_model("claude-haiku-5-5", 1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        assert!((h - (0.10 + 0.50 + 0.01 + 0.125)).abs() < 1e-9);
+        // Sonnet cache read is a flat $0.10/MTok (0.05x input)
+        assert!((cost_model("claude-sonnet-5-5", 0, 0, 1_000_000, 0) - 0.10).abs() < 1e-9);
+        assert!((cost_model("claude-sonnet-5-5", 0, 0, 0, 1_000_000) - 2.5).abs() < 1e-9);
+        let mut m = BTreeMap::new();
+        add(&mut m, 20000, "claude-haiku-5-5", 1_000_000, 0, 0, 0);
+        assert!((m.values().next().unwrap().usd - 0.10).abs() < 1e-9);
     }
 }

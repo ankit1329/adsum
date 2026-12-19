@@ -1,0 +1,92 @@
+//! Noise-driven tier policy (tiny <-> base) with hysteresis, plus the small persisted settings file.
+use crate::models::Tier;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub const LOW_DB: f32 = 8.0;
+pub const HIGH_DB: f32 = 12.0;
+
+/// Switch to base after `low` below LOW_DB; back to tiny after `high` above HIGH_DB.
+pub struct Policy {
+    low: Duration,
+    high: Duration,
+    low_since: Option<Instant>,
+    high_since: Option<Instant>,
+}
+
+impl Policy {
+    /// `scale` shrinks the windows (dev/testing only: ADSUM_TIER_TIMESCALE=10 -> 2 s / 6 s).
+    pub fn new(scale: f32) -> Self {
+        Self { low: Duration::from_secs_f32(20.0 / scale), high: Duration::from_secs_f32(60.0 / scale), low_since: None, high_since: None }
+    }
+    pub fn from_env() -> Self {
+        Self::new(std::env::var("ADSUM_TIER_TIMESCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0))
+    }
+    pub fn reset(&mut self) {
+        self.low_since = None;
+        self.high_since = None;
+    }
+    /// `snr` = the worst SNR among active channels that have a measurement (None = no information: timers hold).
+    pub fn step(&mut self, now: Instant, current: Tier, snr: Option<f32>) -> Option<Tier> {
+        let snr = snr?;
+        if snr < LOW_DB {
+            let s = *self.low_since.get_or_insert(now);
+            self.high_since = None;
+            if current == Tier::Tiny && now.duration_since(s) >= self.low {
+                self.reset();
+                return Some(Tier::Base);
+            }
+        } else if snr > HIGH_DB {
+            let s = *self.high_since.get_or_insert(now);
+            self.low_since = None;
+            if current == Tier::Base && now.duration_since(s) >= self.high {
+                self.reset();
+                return Some(Tier::Tiny);
+            }
+        } else {
+            // dead band: neither timer runs (prevents flapping)
+            self.reset();
+        }
+        None
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// "auto" | "tiny" | "base" | "parakeet"
+    pub tier: String,
+    /// accurate (parakeet) re-check of the last 30 s when the user asks
+    pub recheck: bool,
+    /// the user's own name (speech recognition mishears it)
+    pub user_name: String,
+    /// the assistant's name
+    pub assistant_name: String,
+    /// free text: people, products, terms
+    pub glossary: String,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new() }
+    }
+}
+impl Settings {
+    pub fn pin(&self) -> Option<Tier> {
+        Tier::parse(&self.tier)
+    }
+    pub fn path() -> Option<PathBuf> {
+        crate::stt::models_dir().and_then(|d| d.parent().map(|p| p.join("settings.json")))
+    }
+    pub fn load() -> Self {
+        Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+    pub fn save(&self) {
+        if let Some(p) = Self::path() {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(p, serde_json::to_string(self).unwrap_or_default());
+        }
+    }
+}

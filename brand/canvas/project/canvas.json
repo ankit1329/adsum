@@ -1,0 +1,82 @@
+{
+ "v": 3,
+ "createdOnFiles": {
+  "v": 1,
+  "at": "2026-12-19T08:07:59Z"
+ },
+ "title": "Adsum — Brand & Logo System",
+ "launch": {
+  "view": "canvas"
+ },
+ "pages": [],
+ "boards": {
+  "Brand.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 1440,
+   "h": 860,
+   "title": "01 · Idea and primary logo"
+  },
+  "Logos.dc.html": {
+   "x": 1520,
+   "y": 0,
+   "w": 1440,
+   "h": 1200,
+   "title": "02 · Logo suite"
+  },
+  "Icons.dc.html": {
+   "x": 0,
+   "y": 980,
+   "w": 1440,
+   "h": 880,
+   "title": "03 · App icons, flat"
+  },
+  "ThreeD.dc.html": {
+   "x": 1520,
+   "y": 1320,
+   "w": 1440,
+   "h": 1060,
+   "title": "04 · 3D and glass"
+  },
+  "Orb.dc.html": {
+   "x": 0,
+   "y": 1980,
+   "w": 1440,
+   "h": 990,
+   "title": "05 · Floating orb and senses"
+  },
+  "System.dc.html": {
+   "x": 1520,
+   "y": 2500,
+   "w": 1440,
+   "h": 820,
+   "title": "06 · Colour and type"
+  },
+  "Uses.dc.html": {
+   "x": 0,
+   "y": 3090,
+   "w": 1440,
+   "h": 1290,
+   "title": "07 · In use"
+  },
+  "Small.dc.html": {
+   "x": 1520,
+   "y": 3440,
+   "w": 1440,
+   "h": 800,
+   "title": "08 · Small sizes and one-colour"
+  }
+ },
+ "order": [
+  "Brand.dc.html",
+  "Logos.dc.html",
+  "Icons.dc.html",
+  "ThreeD.dc.html",
+  "Orb.dc.html",
+  "System.dc.html",
+  "Uses.dc.html",
+  "Small.dc.html"
+ ],
+ "notes": {},
+ "designSystems": []
+}

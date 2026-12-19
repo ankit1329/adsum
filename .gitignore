@@ -1,0 +1,7 @@
+node_modules
+target
+.env*
+dist
+
+.models/
+app/src-tauri/target-dev/

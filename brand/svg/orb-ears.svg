@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 160 160" role="img" aria-label="Adsum orb, ears"><defs>
+    <radialGradient id="ob50" cx=".36" cy=".28" r=".95"><stop offset="0" stop-color="#2F5670"/><stop offset=".55" stop-color="#14303F"/><stop offset="1" stop-color="#06121B"/></radialGradient>
+    <radialGradient id="og51" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#5BE8DC" stop-opacity=".55"/><stop offset="1" stop-color="#5BE8DC" stop-opacity="0"/></radialGradient>
+  </defs>
+  <circle cx="80" cy="80" r="48" fill="none" stroke="#5BE8DC" stroke-opacity="0.6" stroke-width="2"/><circle cx="80" cy="80" r="57" fill="none" stroke="#5BE8DC" stroke-opacity="0.34" stroke-width="2"/><circle cx="80" cy="80" r="66" fill="none" stroke="#5BE8DC" stroke-opacity="0.17" stroke-width="2"/>
+  <circle cx="80" cy="80" r="38" fill="url(#ob50)"/>
+  <circle cx="80" cy="80" r="37.2" fill="none" stroke="#5BE8DC" stroke-width="1.6"/>
+  <circle cx="80" cy="83" r="22" fill="url(#og51)"/>
+  <g transform="translate(80 81) scale(.5) translate(-50 -49)"><path d="M22 80 L50 18 L78 80" fill="none" stroke="#F4F8FA" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><circle cx="50" cy="63" r="8.5" fill="#5BE8DC"/></g></svg>

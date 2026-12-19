@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 240 240" role="img" aria-label="Adsum glass orb icon"><defs>
+    <radialGradient id="ob7" cx=".35" cy=".26" r=".9"><stop offset="0" stop-color="#3F6078"/><stop offset=".32" stop-color="#1B3A50"/><stop offset=".72" stop-color="#0A1B28"/><stop offset="1" stop-color="#040C12"/></radialGradient>
+    <linearGradient id="rm8" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".75"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#14C8BD" stop-opacity=".85"/></linearGradient>
+    <radialGradient id="sp9" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#fff" stop-opacity=".55"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="gl10" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#14C8BD" stop-opacity=".9"/><stop offset=".45" stop-color="#14C8BD" stop-opacity=".35"/><stop offset="1" stop-color="#14C8BD" stop-opacity="0"/></radialGradient>
+    <linearGradient id="bw13" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#C7D3DD"/></linearGradient>
+    <radialGradient id="ds11" cx=".36" cy=".3" r=".8"><stop offset="0" stop-color="#EFFFFE"/><stop offset=".28" stop-color="#5BE8DC"/><stop offset=".7" stop-color="#14C8BD"/><stop offset="1" stop-color="#07706C"/></radialGradient>
+    <filter id="bl12" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="9"/></filter>
+    <filter id="fl14" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4"/></filter>
+    <clipPath id="cl15"><circle cx="120" cy="112" r="100"/></clipPath>
+  </defs>
+  <ellipse cx="120" cy="226" rx="72" ry="8" fill="#000" opacity=".5" filter="url(#fl14)"/>
+  <circle cx="120" cy="112" r="100" fill="url(#ob7)"/>
+  <g clip-path="url(#cl15)"><ellipse cx="120" cy="206" rx="80" ry="34" fill="#14C8BD" opacity=".38" filter="url(#bl12)"/></g>
+  <circle cx="120" cy="112" r="99" fill="none" stroke="url(#rm8)" stroke-width="2"/>
+  <ellipse cx="86" cy="50" rx="54" ry="26" transform="rotate(-28 86 50)" fill="url(#sp9)"/>
+  <g transform="translate(120 114) scale(1.22) translate(-50 -49)">
+    <path d="M22 80 L50 18 L78 80" fill="none" stroke="#000" stroke-opacity=".5" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" transform="translate(1.5 3)" filter="url(#fl14)"/>
+    <path d="M22 80 L50 18 L78 80" fill="none" stroke="url(#bw13)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="50" cy="63" r="22" fill="url(#gl10)"/>
+    <circle cx="50" cy="63" r="8.5" fill="url(#ds11)"/>
+  </g></svg>

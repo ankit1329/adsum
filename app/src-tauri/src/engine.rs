@@ -1,0 +1,285 @@
+//! Speech engine control: model download, tier switching, SNR policy monitor, accurate re-check.
+use crate::models::{self, Tier};
+use crate::{emit_state, orb, stt, tiering, AppState};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::AppHandle;
+
+
+pub(crate) type App = Option<AppHandle>;
+
+#[derive(Default)]
+pub(crate) struct Eng {
+    pub(crate) current: Option<Tier>,
+    /// tier the auto policy (or a pin) currently wants; None = default (tiny)
+    pub(crate) desired: Option<Tier>,
+    downloading: Option<Tier>,
+    switching: bool,
+    monitor: bool,
+}
+
+fn notify(app: &App, st: &AppState) {
+    if let Some(a) = app {
+        emit_state(a, st);
+    }
+}
+
+pub(crate) fn audio_on(st: &AppState) -> bool {
+    let f = *st.flags.lock();
+    f.mic || f.sys
+}
+
+fn set_status(app: &App, st: &AppState, s: String) {
+    *st.stt_status.lock() = s;
+    notify(app, st);
+}
+
+pub(crate) fn current_status(st: &AppState) -> String {
+    match st.slot.lock().as_ref() {
+        Some(s) => format!("STT: {}", s.model_name),
+        None => "STT idle (loads when audio is on)".into(),
+    }
+}
+
+fn want_tier(st: &AppState) -> Tier {
+    st.settings.lock().pin().or(st.eng.lock().desired).unwrap_or(Tier::Tiny)
+}
+
+/// Make sure a recognizer is loaded (or being downloaded) once an audio sense is on.
+pub(crate) fn ensure_stt(app: &App, st: &Arc<AppState>) {
+    if st.slot.lock().is_some() {
+        return;
+    }
+    {
+        let e = st.eng.lock();
+        if e.switching || e.downloading.is_some() {
+            return;
+        }
+    }
+    let Some(dir) = stt::models_dir() else {
+        set_status(app, st, "STT: no models folder".into());
+        return;
+    };
+    let want = want_tier(st);
+    if let Some(p) = models::find(&dir, want) {
+        load_into_slot(app, st, p, Some(want));
+        return;
+    }
+    let pinned = st.settings.lock().pin().is_some();
+    if let Some(p) = stt::find_model(&dir) {
+        // something else is installed: use it now, fetch the pinned tier in the background
+        load_into_slot(app, st, p.clone(), models::tier_of(&p));
+        if pinned {
+            start_download(app, st, want);
+        }
+        return;
+    }
+    start_download(app, st, want);
+}
+
+/// Load a model folder and swap it into the shared slot (old recognizer is dropped after the new one is ready).
+fn load_into_slot(app: &App, st: &Arc<AppState>, path: std::path::PathBuf, tier: Option<Tier>) {
+    {
+        let mut e = st.eng.lock();
+        if e.switching {
+            return;
+        }
+        e.switching = true;
+    }
+    let t = Instant::now();
+    let r = stt::load(&path);
+    let secs = t.elapsed().as_secs_f32();
+    match r {
+        Ok(s) => {
+            let name = s.model_name.clone();
+            let old = st.slot.lock().replace(Arc::new(s));
+            let had_old = old.is_some();
+            drop(old);
+            st.eng.lock().current = tier;
+            eprintln!("[stt] loaded {name} in {secs:.2}s{}", if had_old { " (replaced previous)" } else { "" });
+            set_status(app, st, format!("STT: {name}"));
+        }
+        Err(e) => set_status(app, st, format!("STT load failed: {e}")),
+    }
+    st.eng.lock().switching = false;
+    orb::trim_memory();
+}
+
+fn switch_to(app: &App, st: &Arc<AppState>, tier: Tier) {
+    if st.eng.lock().current == Some(tier) {
+        return;
+    }
+    if let Some(p) = stt::models_dir().and_then(|d| models::find(&d, tier)) {
+        load_into_slot(app, st, p, Some(tier));
+    }
+}
+
+/// Switch now if installed, else download first (the current model keeps transcribing meanwhile).
+fn change_tier(app: &App, st: &Arc<AppState>, tier: Tier) {
+    if stt::models_dir().and_then(|d| models::find(&d, tier)).is_some() {
+        switch_to(app, st, tier);
+    } else {
+        start_download(app, st, tier);
+    }
+}
+
+fn start_download(app: &App, st: &Arc<AppState>, tier: Tier) {
+    {
+        let mut e = st.eng.lock();
+        if e.downloading.is_some() {
+            return;
+        }
+        e.downloading = Some(tier);
+    }
+    let Some(dir) = stt::models_dir() else {
+        st.eng.lock().downloading = None;
+        return;
+    };
+    let (app, st) = (app.clone(), st.clone());
+    let _ = std::thread::Builder::new().name("model-dl".into()).spawn(move || {
+        let t0 = Instant::now();
+        set_status(&app, &st, format!("Downloading {} model...", tier.id()));
+        let r = models::download(tier, &dir, &|stage, done, total| {
+            let pct = (done * 100 / total.max(1)).min(100);
+            let msg = if stage == "download" {
+                format!("Downloading {} model {pct}% ({}/{} MB)", tier.id(), done / 1_000_000, total / 1_000_000)
+            } else {
+                format!("Unpacking {} model {pct}%", tier.id())
+            };
+            set_status(&app, &st, msg);
+        });
+        st.eng.lock().downloading = None;
+        match r {
+            Ok(_) => {
+                eprintln!("[models] {} downloaded+extracted in {:.1}s", tier.id(), t0.elapsed().as_secs_f32());
+                if audio_on(&st) && want_tier(&st) == tier {
+                    switch_to(&app, &st, tier);
+                } else {
+                    set_status(&app, &st, current_status(&st));
+                }
+            }
+            Err(e) => {
+                eprintln!("[models] {} download failed: {e}", tier.id());
+                let cur = current_status(&st);
+                let msg = if st.slot.lock().is_some() { format!("{cur} ({} download failed: {e})", tier.id()) } else { format!("Model download failed: {e}") };
+                set_status(&app, &st, msg);
+            }
+        }
+    });
+}
+
+/// Background watcher while audio is on: applies the SNR policy (auto mode only).
+pub(crate) fn ensure_monitor(app: &App, st: &Arc<AppState>) {
+    {
+        let mut e = st.eng.lock();
+        if e.monitor {
+            return;
+        }
+        e.monitor = true;
+    }
+    let (app, st) = (app.clone(), st.clone());
+    let _ = std::thread::Builder::new().name("tier-monitor".into()).spawn(move || {
+        let mut pol = tiering::Policy::from_env();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if !audio_on(&st) {
+                st.eng.lock().monitor = false;
+                break;
+            }
+            if st.settings.lock().pin().is_some() {
+                pol.reset();
+                continue;
+            }
+            let (cur, busy) = {
+                let e = st.eng.lock();
+                (e.current, e.switching)
+            };
+            let Some(cur) = cur else { continue };
+            if busy {
+                continue;
+            }
+            let snr = worst_snr(&st);
+            // noise went away while base was still downloading: no point loading it afterwards
+            if cur == Tier::Tiny && snr.map_or(false, |v| v > tiering::HIGH_DB) {
+                st.eng.lock().desired = Some(Tier::Tiny);
+            }
+            if let Some(t) = pol.step(Instant::now(), cur, snr) {
+                eprintln!("[tier] policy -> {} (worst SNR {:.1} dB)", t.id(), snr.unwrap_or(0.0));
+                st.eng.lock().desired = Some(t);
+                change_tier(&app, &st, t);
+            }
+        }
+    });
+}
+
+/// SNR that may trigger Base: the MIC channel only (benchmark: Base is worse than Tiny on call/system audio;
+/// it only wins on a noisy mic). The system-audio SNR is measured and shown but never switches tiers.
+pub(crate) fn worst_snr(st: &AppState) -> Option<f32> {
+    if st.flags.lock().mic { st.mic_meter.get() } else { None }
+}
+
+pub(crate) fn apply_tier_setting(app: &App, st: &Arc<AppState>) {
+    if !audio_on(st) {
+        return;
+    }
+    let cur = st.eng.lock().current;
+    let pin = st.settings.lock().pin();
+    match pin {
+        Some(t) if cur != Some(t) => change_tier(app, st, t),
+        None if cur == Some(Tier::Parakeet) => {
+            st.eng.lock().desired = Some(Tier::Tiny);
+            change_tier(app, st, Tier::Tiny);
+        }
+        _ => {}
+    }
+}
+
+fn rms(s: &[f32]) -> f32 {
+    if s.is_empty() { 0.0 } else { (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt() }
+}
+
+/// Run the parakeet model in `parakeet_dir` over each (who, audio) window. Returns texts and (load s, decode s). The model is dropped on return.
+pub(crate) fn recheck_core(parakeet_dir: &std::path::Path, windows: &[(&'static str, Vec<f32>)]) -> Result<(Vec<(&'static str, String)>, f32, f32), String> {
+    let t0 = Instant::now();
+    let m = stt::load(parakeet_dir)?;
+    let load = t0.elapsed().as_secs_f32();
+    let t1 = Instant::now();
+    let out = windows.iter().map(|(w, a)| (*w, m.transcribe(a))).filter(|(_, t)| !t.is_empty()).collect();
+    let dec = t1.elapsed().as_secs_f32();
+    drop(m);
+    Ok((out, load, dec))
+}
+
+/// Accurate re-check of the last 30 s per active channel (setting, default off). Returns replacement texts and a note.
+pub(crate) fn recheck(app: &App, st: &Arc<AppState>) -> (Vec<(&'static str, String)>, Option<String>) {
+    let f = *st.flags.lock();
+    if !st.settings.lock().recheck || !(f.mic || f.sys) {
+        return (vec![], None);
+    }
+    let Some(p) = stt::models_dir().and_then(|d| models::find(&d, Tier::Parakeet)) else {
+        start_download(app, st, Tier::Parakeet);
+        return (vec![], Some("re-check skipped: accurate model is downloading".into()));
+    };
+    let t = Instant::now();
+    let mut wins: Vec<(&'static str, Vec<f32>)> = vec![];
+    for (who, ch, on) in [("Me", &st.mic, f.mic), ("Them", &st.sys, f.sys)] {
+        if on {
+            let a = ch.snapshot_tail(30 * 16_000);
+            if a.len() > 8_000 && rms(&a) > 0.001 {
+                wins.push((who, a));
+            }
+        }
+    }
+    if wins.is_empty() {
+        return (vec![], None);
+    }
+    match recheck_core(&p, &wins) {
+        Ok((out, load, dec)) => {
+            orb::trim_memory();
+            let total = t.elapsed().as_secs_f32();
+            eprintln!("[recheck] +{total:.2}s (load {load:.2}s, decode {dec:.2}s, {} ch)", wins.len());
+            (out, Some(format!("re-check +{total:.1}s (load {load:.1}s, decode {dec:.1}s)")))
+        }
+        Err(e) => (vec![], Some(format!("re-check failed: {e}"))),
+    }
+}

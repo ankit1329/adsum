@@ -1,0 +1,72 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; background: #14171c; color: #e6e8eb; font: 12px/1.4 "Segoe UI", sans-serif; overflow: hidden; }
+      #app { display: flex; flex-direction: column; height: 100%; padding: 8px; gap: 6px; border: 1px solid #2a2f38; }
+      header { display: flex; align-items: center; justify-content: space-between; font-weight: 600; cursor: default; }
+      header button { background: none; border: 0; color: #9aa3ad; cursor: pointer; font-size: 14px; }
+      .senses { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+      .sense { background: #1d222a; border: 1px solid #2a2f38; border-radius: 6px; padding: 4px; text-align: center; cursor: pointer; position: relative; }
+      .sense.on { border-color: #5fd0c0; background: #1b2c2b; }
+      .sense img { width: 20px; height: 20px; filter: invert(0.85); display: block; margin: 0 auto 2px; }
+      .meter { height: 4px; background: #2a2f38; border-radius: 2px; margin-top: 3px; overflow: hidden; }
+      .meter i { display: block; height: 100%; width: 0; background: #5fd0c0; }
+      .dot { width: 7px; height: 7px; border-radius: 50%; background: #444b55; position: absolute; top: 4px; right: 4px; }
+      .on .dot { background: #5fd0c0; }
+      .sense.cam.on .dot { background: #ff6b5b; }
+      video { width: 96px; height: 72px; background: #000; border-radius: 4px; display: none; }
+      .row { display: flex; gap: 6px; align-items: flex-start; }
+      textarea, input { width: 100%; background: #1d222a; color: inherit; border: 1px solid #2a2f38; border-radius: 6px; padding: 6px; font: inherit; }
+      textarea { resize: none; height: 44px; }
+      button.b { background: #2b6f66; color: #fff; border: 0; border-radius: 6px; padding: 6px 10px; cursor: pointer; font: inherit; }
+      button.b.alt { background: #2a2f38; }
+      .box { background: #1a1e25; border: 1px solid #2a2f38; border-radius: 6px; padding: 6px; overflow: auto; white-space: pre-wrap; }
+      #answer { flex: 1; min-height: 70px; }
+      #transcript { height: 90px; color: #b6bdc6; }
+      #files { color: #b6bdc6; }
+      #spend { color: #8a93a0; font-size: 11px; }
+      #spend.warn { color: #d9a441; }
+      #stats { color: #8a93a0; font-size: 11px; }
+      #dropzone.over { outline: 2px dashed #5fd0c0; }
+      details summary { cursor: pointer; color: #9aa3ad; }
+      .me { color: #7fb7ff; } .them { color: #f0b86e; }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <header data-tauri-drag-region>
+        <span data-tauri-drag-region>Adsum</span>
+        <span><span id="snr" style="font-weight:400;color:#6b7480;font-size:10px"></span> <span id="stt" style="font-weight:400;color:#8a93a0;font-size:11px"></span> <button id="close" title="Hide">x</button></span>
+      </header>
+      <div class="senses">
+        <div class="sense" data-s="mic"><span class="dot"></span><img src="/sense-mic.svg" />Mic<div class="meter"><i id="m-mic"></i></div></div>
+        <div class="sense" data-s="sys"><span class="dot"></span><img src="/sense-audio.svg" />System<div class="meter"><i id="m-sys"></i></div></div>
+        <div class="sense" data-s="screen"><span class="dot"></span><img src="/sense-screen.svg" />Screen<div class="meter"></div></div>
+        <div class="sense cam" data-s="camera"><span class="dot"></span><img src="/sense-camera.svg" />Camera<div class="meter"></div></div>
+        <div class="sense" data-s="files"><span class="dot"></span><img src="/sense-media.svg" />Files<div class="meter"></div></div>
+      </div>
+      <div class="row"><video id="cam" autoplay muted playsinline></video><div id="files" class="box" style="flex:1;min-height:40px">Drop files here</div></div>
+      <div class="row">
+        <textarea id="q" placeholder="Ask (Ctrl+Enter)"></textarea>
+        <div style="display:flex;flex-direction:column;gap:4px"><button class="b" id="ask">Ask</button><button class="b alt" id="peek">Peek</button></div>
+      </div>
+      <div id="answer" class="box"></div>
+      <div id="transcript" class="box">Transcript</div>
+      <details>
+        <summary>Settings <span id="keystat"></span></summary>
+        <div class="row" style="margin-top:4px;align-items:center"><span>Speech model</span><select id="tier" style="background:#1d222a;color:inherit;border:1px solid #2a2f38;border-radius:6px;padding:3px"><option value="auto">Auto</option><option value="tiny">Tiny</option><option value="base">Base (noisy mic)</option><option value="parakeet">Parakeet (most accurate)</option></select></div>
+        <label class="row" style="margin-top:4px;align-items:center"><input type="checkbox" id="recheck" style="width:auto" /> Accurate re-check of the last 30 s when I ask (slower)</label>
+        <div class="row" style="margin-top:4px"><input id="uname" placeholder="Your name" /><input id="aname" placeholder="Assistant name (Adsum)" /></div>
+        <div class="row" style="margin-top:4px"><textarea id="gloss" rows="2" placeholder="Names and terms speech recognition may mishear (people, products), comma or line separated"></textarea></div>
+        <div class="row" style="margin-top:4px"><input id="key" type="password" placeholder="Anthropic API key" /><button class="b" id="savekey">Save</button></div>
+      </details>
+      <div id="stats">no asks yet</div>
+      <div id="spend"></div>
+    </div>
+    <script type="module" src="/src/panel.ts"></script>
+  </body>
+</html>

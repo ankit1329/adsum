@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 240 240" role="img" aria-label="Adsum 3D app icon"><defs>
+    <linearGradient id="tb34" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#D5DEE6"/></linearGradient>
+    <linearGradient id="tr35" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".55"/><stop offset=".4" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#14C8BD" stop-opacity=".35"/></linearGradient>
+    <linearGradient id="tg36" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".30"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="tw37" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2C5068"/><stop offset="1" stop-color="#0F2433"/></linearGradient>
+    <radialGradient id="tl41" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#14C8BD" stop-opacity=".6"/><stop offset="1" stop-color="#14C8BD" stop-opacity="0"/></radialGradient>
+    <radialGradient id="td38" cx=".36" cy=".3" r=".8"><stop offset="0" stop-color="#EFFFFE"/><stop offset=".28" stop-color="#5BE8DC"/><stop offset=".7" stop-color="#14C8BD"/><stop offset="1" stop-color="#07706C"/></radialGradient>
+    <filter id="ts39" x="-30%" y="-30%" width="160%" height="170%"><feGaussianBlur stdDeviation="9"/></filter>
+    <clipPath id="tc40"><rect x="20" y="14" width="200" height="200" rx="48"/></clipPath>
+  </defs>
+  <rect x="26" y="30" width="188" height="196" rx="48" fill="#000" opacity=".42" filter="url(#ts39)"/>
+  <rect x="20" y="14" width="200" height="200" rx="48" fill="url(#tb34)"/>
+  <g clip-path="url(#tc40)"><ellipse cx="120" cy="40" rx="150" ry="62" fill="url(#tg36)"/></g>
+  <rect x="21" y="15" width="198" height="198" rx="47" fill="none" stroke="url(#tr35)" stroke-width="2"/>
+  <g transform="translate(120 114) scale(1.45) translate(-50 -49)">
+    <circle cx="52" cy="66" r="24" fill="url(#tl41)"/>
+    <g transform="translate(5.60 7.60)"><path d="M22 80 L50 18 L78 80" fill="none" stroke="#06424a" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/></g><g transform="translate(4.90 6.65)"><path d="M22 80 L50 18 L78 80" fill="none" stroke="#075259" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/></g><g transform="translate(4.20 5.70)"><path d="M22 80 L50 18 L78 80" fill="none" stroke="#096267" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/></g><g transform="translate(3.50 4.75)"><path d="M22 80 L50 18 L78 80" fill="none" stroke="#0a7276" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/></g><g transform="translate(2.80 3.80)"><path d="M22 80 L50 18 L78 80" fill="none" stroke="#0c8384" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/></g><g transform="translate(2.10 2.85)"><path d="M22 80 L50 18 L78 80" fill="none" stroke="#0d9393" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><circle cx="50" cy="63" r="8.5" fill="#0d9393"/></g><g transform="translate(1.40 1.90)"><path d="M22 80 L50 18 L78 80" fill="none" stroke="#0fa3a1" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><circle cx="50" cy="63" r="8.5" fill="#0fa3a1"/></g><g transform="translate(0.70 0.95)"><path d="M22 80 L50 18 L78 80" fill="none" stroke="#10b3b0" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><circle cx="50" cy="63" r="8.5" fill="#10b3b0"/></g><path d="M22 80 L50 18 L78 80" fill="none" stroke="url(#tw37)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/><circle cx="50" cy="63" r="8.5" fill="url(#td38)"/>
+  </g></svg>

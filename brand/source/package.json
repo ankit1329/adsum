@@ -1,0 +1,13 @@
+{
+  "name": "adsum-brand-source",
+  "private": true,
+  "scripts": {
+    "build": "node build.js",
+    "export": "node export.js",
+    "all": "node build.js && node export.js"
+  },
+  "dependencies": {
+    "sharp": "^0.35.6",
+    "png-to-ico": "^3.0.2"
+  }
+}

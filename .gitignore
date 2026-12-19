@@ -11,3 +11,4 @@ app/src-tauri/target-screen/
 app/src-tauri/target-diag/
 app/src-tauri/target-hints/
 app/src-tauri/target-wire/
+app/src-tauri/target-mem/

@@ -47,6 +47,8 @@ pub struct Senses {
     /// Volatile newest lines.
     pub transcript: Option<String>,
     pub files: Option<String>,
+    /// Summaries of earlier sessions retrieved from memory (volatile part, never cached).
+    pub memory: Option<String>,
     pub notes: Vec<String>,
     pub user_name: String,
     pub assistant_name: String,
@@ -104,6 +106,9 @@ pub fn build_body(question: &str, s: &Senses) -> Value {
         c.push(json!({"type":"text","text":"[Camera frame]"}));
         c.push(image_block(j));
     }
+    if let Some(m) = &s.memory {
+        c.push(json!({"type":"text","text":m}));
+    }
     if let Some(t) = &s.transcript {
         c.push(json!({"type":"text","text":t}));
     }
@@ -151,6 +156,7 @@ fn sources_json(s: &Senses) -> Value {
         "image": s.screen_jpeg.is_some(), "camera": s.camera_jpeg.is_some(),
         "files_chars": s.files.as_ref().map(|f| f.chars().count()),
         "transcript_lines": tl,
+        "memory_chars": s.memory.as_ref().map(|m| m.chars().count()),
         "summary": s.transcript_context.as_deref().map(|c| c.contains("Session summary")).unwrap_or(false),
     })
 }

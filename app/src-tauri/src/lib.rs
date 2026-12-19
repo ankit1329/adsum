@@ -1,6 +1,7 @@
 mod ask;
 mod audio;
 mod condense;
+mod memory;
 mod diag;
 mod engine;
 mod models;
@@ -141,6 +142,9 @@ fn start_audio(app: &AppHandle, st: &Arc<AppState>, who: &'static str) -> Result
         diag::content("transcript", json!({"who": who, "speaker": speaker, "text": text, "dur_s": seg_end.duration_since(seg_start).as_secs_f32(), "tier": tier_id(&st2), "model": st2.slot.lock().as_ref().map(|s| s.model_name.clone())}));
         let _ = app2.emit("transcript", json!({"who": who, "text": text, "speaker": speaker}));
         let mut t = st2.transcript.lock();
+        if let Some(sp) = &speaker {
+            memory::note_speaker(sp);
+        }
         t.push(Line { at: Instant::now(), wall: condense::wall_now(), seq: condense::next_seq(), who, text, speaker });
         // self-cleaning: the background condenser replaces old lines with a summary; this is the hard cap
         let chars: Vec<usize> = t.iter().map(|l| l.text.len() + 24).collect();
@@ -198,6 +202,7 @@ fn apply_sense_inner(app: &AppHandle, st: &Arc<AppState>, name: &str, on: bool) 
     }
     release_stt(app, st);
     emit_state(app, st);
+    memory::sense_changed(st);
     Ok(())
 }
 
@@ -209,6 +214,7 @@ pub(crate) fn pause_all(app: &AppHandle, st: &Arc<AppState>) {
     *st.flags.lock() = Flags::default();
     release_stt(app, st);
     emit_state(app, st);
+    memory::sense_changed(st);
 }
 
 /// The panel webview exists only while open: created on open, destroyed on close.
@@ -278,6 +284,14 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
                     _ => s.developer = v,
                 }
             }
+            "memory" => s.memory = value.as_bool().ok_or("memory must be a bool")?,
+            "memory_days" => {
+                let v = value.as_u64().ok_or("memory_days must be a number")?;
+                if !(1..=3650).contains(&v) {
+                    return Err("keep between 1 and 3650 days".into());
+                }
+                s.memory_days = v as u32;
+            }
             "hints" => s.hints = value.as_bool().ok_or("hints must be a bool")?,
             "hint_meeting" | "hint_audio" => {
                 let v = value.as_str().unwrap_or("");
@@ -296,6 +310,9 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
             _ => return Err(format!("unknown setting {key}")),
         }
         s.save();
+    }
+    if key.starts_with("memory") {
+        memory::sense_changed(&st);
     }
     if key.starts_with("hint") {
         hints::apply(&app, &st);
@@ -462,6 +479,9 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
         s.user_name = cfg.user_name.clone();
         s.assistant_name = cfg.assistant_name.clone();
         s.glossary = cfg.glossary.clone();
+        if cfg.memory {
+            s.memory = memory::recall(&question, &cfg.glossary);
+        }
     }
     let r = ask::send(&question, s);
     if let Ok(a) = &r {
@@ -556,7 +576,7 @@ pub fn run() {
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
             set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask,
-            hints::get_hint, hints::hint_accept, hints::hint_snooze, diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export
+            memory::memory_info, memory::memory_delete, memory::memory_forget_all, hints::get_hint, hints::hint_accept, hints::hint_snooze, diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export
         ])
         .setup(move |app| {
             let h = app.handle().clone();
@@ -588,6 +608,7 @@ pub fn run() {
                 .build(app)?;
             orb::start(h.clone(), "idle");
             condense::spawn(state.clone());
+            memory::spawn(state.clone());
             hints::apply(&h, &state);
             // levels at ~10 Hz
             let (h3, st4) = (h.clone(), state.clone());
@@ -615,8 +636,10 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building Adsum")
-        .run(|_app, ev| {
+        .run(|app, ev| {
             if let RunEvent::Exit = ev {
+                let st = app.state::<Arc<AppState>>().inner().clone();
+                memory::shutdown(&st);
                 diag::shutdown();
             }
             // no windows exist while the panel is closed: keep running

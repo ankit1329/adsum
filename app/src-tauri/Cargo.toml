@@ -26,6 +26,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = "0.4"
 bzip2 = "0.6"
 parking_lot = "0.12"
+rusqlite = { version = "0.32", features = ["bundled"] }
 windows = { version = "0.58", features = [
   "Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Globalization", "Foundation", "Foundation_Collections",
   "Win32_Foundation", "Win32_System_WinRT", "Win32_System_Console",

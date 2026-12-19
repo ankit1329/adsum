@@ -80,10 +80,14 @@ pub struct Settings {
     /// "off" | "hint" | "auto"
     pub hint_meeting: String,
     pub hint_audio: String,
+    /// memory across sessions: store a summary per session (never raw transcript)
+    pub memory: bool,
+    /// sessions older than this many days are deleted
+    pub memory_days: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint".into(), hint_audio: "hint".into() }
+        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint".into(), hint_audio: "hint".into(), memory: true, memory_days: 90 }
     }
 }
 impl Settings {

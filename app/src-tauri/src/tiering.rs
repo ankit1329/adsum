@@ -65,10 +65,12 @@ pub struct Settings {
     pub assistant_name: String,
     /// free text: people, products, terms
     pub glossary: String,
+    /// monthly API spend limit in USD; asks stop once this month's spend reaches it
+    pub budget_usd: f64,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new() }
+        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD }
     }
 }
 impl Settings {

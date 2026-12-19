@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub const BUDGET_USD: f64 = 200.0;
+/// Default monthly spend limit; the user can change it in Settings.
+pub const DEFAULT_BUDGET_USD: f64 = 100.0;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Day {
@@ -73,9 +74,24 @@ fn sums(m: &BTreeMap<String, Day>, today: i64) -> (f64, f64) {
     (m.get(&t).map(|d| d.usd).unwrap_or(0.0), m.iter().filter(|(k, _)| k.starts_with(month)).map(|(_, d)| d.usd).sum())
 }
 
-pub fn summary() -> Value {
+/// This calendar month's spend (UTC) in USD.
+pub fn month_spend() -> f64 {
+    sums(&load(), today_days()).1
+}
+
+pub fn summary(budget: f64) -> Value {
     let (today, month) = sums(&load(), today_days());
-    json!({"today": today, "month": month, "budget": BUDGET_USD, "pct": month / BUDGET_USD * 100.0})
+    let pct = if budget > 0.0 { month / budget * 100.0 } else { 100.0 };
+    json!({"today": today, "month": month, "budget": budget, "pct": pct, "exhausted": month >= budget})
+}
+
+/// Err with a user-facing message once this month's spend has reached the budget.
+pub fn check_budget(budget: f64) -> Result<(), String> {
+    let m = month_spend();
+    if m >= budget {
+        return Err(format!("Monthly budget reached: ${m:.2} spent of ${budget:.0}. Raise the budget in Settings to keep asking."));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

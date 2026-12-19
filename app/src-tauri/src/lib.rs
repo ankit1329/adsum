@@ -5,6 +5,7 @@ mod models;
 mod tiering;
 mod usage;
 mod files;
+mod meeting;
 mod orb;
 mod selftest;
 mod stt;
@@ -38,6 +39,7 @@ struct Line {
     at: Instant,
     who: &'static str,
     text: String,
+    speaker: Option<String>,
 }
 
 pub(crate) struct AppState {
@@ -123,14 +125,18 @@ fn start_audio(app: &AppHandle, st: &Arc<AppState>, who: &'static str) -> Result
     let (tx, rx) = channel();
     let (app2, st2) = (app.clone(), st.clone());
     let meter = if who == "Me" { st.mic_meter.clone() } else { st.sys_meter.clone() };
-    stt::spawn_segmenter(who, rx, st.slot.clone(), meter, move |who, text| {
-        let _ = app2.emit("transcript", json!({"who": who, "text": text}));
+    stt::spawn_segmenter_timed(who, rx, st.slot.clone(), meter, move |who, text, seg_start, seg_end| {
+        let speaker = if who == "Them" { meeting::label_for(seg_start, seg_end) } else { None };
+        let _ = app2.emit("transcript", json!({"who": who, "text": text, "speaker": speaker}));
         let mut t = st2.transcript.lock();
-        t.push(Line { at: Instant::now(), who, text });
+        t.push(Line { at: Instant::now(), who, text, speaker });
         // self-cleaning: drop anything older than 10 minutes
         t.retain(|l| l.at.elapsed() < Duration::from_secs(600));
     });
     audio::start(ch, who == "Them", Some(tx))?;
+    if who == "Them" {
+        meeting::start(app);
+    }
     engine::ensure_monitor(&a, st);
     Ok(())
 }
@@ -159,7 +165,7 @@ fn apply_sense(app: &AppHandle, st: &Arc<AppState>, name: &str, on: bool) -> Res
                     return Err(e);
                 }
             } else {
-                if name == "mic" { st.mic.stop() } else { st.sys.stop() }
+                if name == "mic" { st.mic.stop() } else { st.sys.stop(); meeting::stop(); }
                 set(false);
             }
         }
@@ -173,6 +179,7 @@ fn apply_sense(app: &AppHandle, st: &Arc<AppState>, name: &str, on: bool) -> Res
 pub(crate) fn pause_all(app: &AppHandle, st: &Arc<AppState>) {
     st.mic.stop();
     st.sys.stop();
+    meeting::stop();
     *st.flags.lock() = Flags::default();
     release_stt(app, st);
     emit_state(app, st);
@@ -235,6 +242,13 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
                 s.assistant_name = if v.is_empty() { "Adsum".into() } else { v };
             }
             "glossary" => s.glossary = value.as_str().ok_or("glossary must be a string")?.chars().take(4000).collect(),
+            "budget_usd" => {
+                let v = value.as_f64().ok_or("budget_usd must be a number")?;
+                if !(1.0..=10000.0).contains(&v) {
+                    return Err("budget must be between $1 and $10,000".into());
+                }
+                s.budget_usd = v;
+            }
             _ => return Err(format!("unknown setting {key}")),
         }
         s.save();
@@ -252,12 +266,12 @@ fn get_state(st: St) -> serde_json::Value {
     let tr: Vec<_> = {
         let t = st.transcript.lock();
         let skip = t.len().saturating_sub(40);
-        t.iter().skip(skip).map(|l| json!({"who": l.who, "text": l.text})).collect()
+        t.iter().skip(skip).map(|l| json!({"who": l.who, "text": l.text, "speaker": l.speaker})).collect()
     };
     let files: Vec<_> = st.files.lock().iter().map(|i| json!({"name": i.name, "kind": i.kind, "size": i.size, "text": i.text.is_some(), "truncated": i.truncated})).collect();
     let (answer, stats) = st.last_answer.lock().clone();
     let (settings, installed) = (st.settings.lock().clone(), Tier::ALL.iter().filter(|t| stt::models_dir().and_then(|d| models::find(&d, **t)).is_some()).map(|t| t.id()).collect::<Vec<_>>());
-    json!({"flags": f, "orb": orb_name(&f), "stt": *st.stt_status.lock(), "tier": tier_id(&st), "snr": snr_json(&st), "settings": settings, "installed": installed, "key": ask::get_key().is_some(), "usage": usage::summary(),
+    json!({"flags": f, "orb": orb_name(&f), "stt": *st.stt_status.lock(), "tier": tier_id(&st), "snr": snr_json(&st), "settings": settings, "installed": installed, "key": ask::get_key().is_some(), "usage": usage::summary(st.settings.lock().budget_usd), "meeting": meeting::status(),
            "transcript": tr, "files": files, "answer": answer, "stats": stats})
 }
 
@@ -316,6 +330,7 @@ fn peek() -> Result<serde_json::Value, String> {
 #[tauri::command(async)]
 fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>) -> Result<ask::AskResult, String> {
     use base64::Engine;
+    usage::check_budget(st.settings.lock().budget_usd)?;
     let flags = *st.flags.lock();
     let mut s = ask::Senses::default();
     if flags.screen {
@@ -356,7 +371,7 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
             .iter()
             .filter(|l| l.at.elapsed() < Duration::from_secs(120))
             .filter(|l| !(l.at.elapsed() < Duration::from_secs(30) && re.iter().any(|(w, _)| *w == l.who)))
-            .map(|l| format!("[{} {}s ago] {}", l.who, l.at.elapsed().as_secs(), l.text))
+            .map(|l| format!("[{} {}s ago] {}", l.speaker.as_deref().unwrap_or(l.who), l.at.elapsed().as_secs(), l.text))
             .collect();
         for (w, text) in &re {
             txt.push(format!("[{w}, last 30s, accurate re-check] {text}"));
@@ -398,7 +413,7 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
         usage::record(a.input_tokens - a.cache_read_tokens - a.cache_write_tokens, a.output_tokens, a.cache_read_tokens, a.cache_write_tokens);
     }
     let r = r.map(|mut a| {
-        a.usage = Some(usage::summary());
+        a.usage = Some(usage::summary(st.settings.lock().budget_usd));
         a
     });
     *st.last_answer.lock() = match &r {
@@ -436,6 +451,10 @@ pub(crate) fn new_state() -> Arc<AppState> {
 }
 
 pub fn run() {
+    if std::env::args().any(|a| a == "--meeting-probe") {
+        meeting::probe_once();
+        return;
+    }
     if std::env::args().any(|a| a == "--selftest") {
         selftest::run();
         return;
@@ -459,7 +478,7 @@ pub fn run() {
         )
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
-            set_sense, set_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask
+            set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask
         ])
         .setup(move |app| {
             let h = app.handle().clone();

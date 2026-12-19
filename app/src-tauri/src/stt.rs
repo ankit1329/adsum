@@ -275,6 +275,17 @@ pub fn spawn_segmenter(
     meter: Arc<Meter>,
     on_line: impl Fn(&'static str, String) + Send + 'static,
 ) {
+    spawn_segmenter_timed(who, rx, slot, meter, move |w, t, _, _| on_line(w, t));
+}
+
+/// Same, but the callback also gets the segment's start and end instants (the segment is cut when speech ends).
+pub fn spawn_segmenter_timed(
+    who: &'static str,
+    rx: Receiver<Vec<f32>>,
+    slot: Slot,
+    meter: Arc<Meter>,
+    on_line: impl Fn(&'static str, String, std::time::Instant, std::time::Instant) + Send + 'static,
+) {
     std::thread::Builder::new()
         .name(format!("stt-{who}"))
         .spawn(move || {
@@ -291,11 +302,13 @@ pub fn spawn_segmenter(
             let mut snr = Snr::new();
             let flush = |seg: &mut Vec<f32>| {
                 if seg.len() > 16_000 / 3 {
+                    let end = std::time::Instant::now();
+                    let start = end.checked_sub(std::time::Duration::from_secs_f32(seg.len() as f32 / 16_000.0)).unwrap_or(end);
                     let cur = slot.lock().clone();
                     if let Some(stt) = cur {
                         let t = stt.transcribe(seg);
                         if !t.is_empty() {
-                            on_line(who, t);
+                            on_line(who, t, start, end);
                         }
                     }
                 }

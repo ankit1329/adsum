@@ -5,3 +5,4 @@ dist
 
 .models/
 app/src-tauri/target-dev/
+app/src-tauri/target-meet/

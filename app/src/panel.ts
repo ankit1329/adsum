@@ -4,7 +4,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 type Flags = { mic: boolean; sys: boolean; screen: boolean; camera: boolean; files: boolean };
-type Line = { who: string; text: string };
+type Line = { who: string; text: string; speaker?: string | null };
+type Speaking = { name: string | null; presenter: string | null; active: boolean };
 type FileInfo = { name: string; kind: string; size: number; text: boolean; truncated: boolean };
 type State = { flags: Flags; orb: string; stt: string; key?: boolean; transcript?: Line[]; files?: FileInfo[]; answer?: string; stats?: string };
 
@@ -71,7 +72,9 @@ listen<{ mic: number; sys: number }>("levels", (e) => {
 
 function addLine(l: Line) {
   const d = document.createElement("div");
-  d.innerHTML = `<b class="${l.who === "Me" ? "me" : "them"}">${l.who}:</b> `;
+  const who = l.speaker || l.who;
+  d.innerHTML = `<b class="${l.who === "Me" ? "me" : "them"}"></b> `;
+  d.firstElementChild!.textContent = who + ":";
   d.append(document.createTextNode(l.text));
   tr.append(d);
   while (tr.children.length > 40) tr.firstElementChild!.remove(); // bounded
@@ -164,24 +167,41 @@ function showSnr(tier: string | null | undefined, snr?: Snr) {
 }
 listen<{ snr: Snr; tier: string | null }>("levels", (e) => showSnr(e.payload.tier, e.payload.snr));
 listen<{ snr: Snr; tier: string | null }>("state", (e) => showSnr(e.payload.tier, e.payload.snr));
-type Usage = { today: number; month: number; budget: number; pct: number };
+type Usage = { today: number; month: number; budget: number; pct: number; exhausted?: boolean };
 function showSpend(u?: Usage | null) {
   if (!u) return;
   const el = $("spend");
   el.textContent = `Spend today $${u.today.toFixed(2)} | this month $${u.month.toFixed(2)} of $${u.budget.toFixed(0)} (${u.pct.toFixed(0)}%)`;
-  el.classList.toggle("warn", u.pct >= 80);
+  el.classList.toggle("warn", u.pct >= 80 && !u.exhausted);
+  el.classList.toggle("over", !!u.exhausted);
+  if (u.exhausted) el.textContent += " — budget reached, asks paused";
 }
 for (const [id, key] of [["uname", "user_name"], ["aname", "assistant_name"], ["gloss", "glossary"]] as const) {
   $(id).addEventListener("change", (e) => invoke("set_setting", { key, value: (e.target as HTMLInputElement).value }));
 }
-invoke<{ tier: string | null; snr: Snr; usage: Usage; settings: { tier: string; recheck: boolean; user_name: string; assistant_name: string; glossary: string } }>("get_state").then((s) => {
+invoke<{ tier: string | null; snr: Snr; usage: Usage; settings: { tier: string; recheck: boolean; user_name: string; assistant_name: string; glossary: string; budget_usd: number } }>("get_state").then((s) => {
   showSpend(s.usage);
   $<HTMLInputElement>("uname").value = s.settings.user_name;
   $<HTMLInputElement>("aname").value = s.settings.assistant_name;
   $<HTMLTextAreaElement>("gloss").value = s.settings.glossary;
+  $<HTMLInputElement>("budget").value = String(s.settings.budget_usd);
   showSnr(s.tier, s.snr);
   $<HTMLSelectElement>("tier").value = s.settings.tier;
   $<HTMLInputElement>("recheck").checked = s.settings.recheck;
 });
 $("tier").addEventListener("change", (e) => invoke("set_setting", { key: "tier", value: (e.target as HTMLSelectElement).value }));
 $("recheck").addEventListener("change", (e) => invoke("set_setting", { key: "recheck", value: (e.target as HTMLInputElement).checked }));
+$("budget").addEventListener("change", (e) => {
+  const v = Number((e.target as HTMLInputElement).value);
+  invoke("set_setting", { key: "budget_usd", value: v }).then(() => invoke<{ usage: Usage }>("get_state").then((s) => showSpend(s.usage))).catch((err) => alert(String(err)));
+});
+
+// subtle "Speaking: <name>" line, only while a Teams meeting is being read
+const spk = document.createElement("div");
+spk.style.cssText = "font-size:10px;color:#6b7480;min-height:12px;display:none";
+tr.before(spk);
+listen<Speaking>("speaking", (e) => {
+  const p = e.payload;
+  spk.style.display = p.active ? "block" : "none";
+  spk.textContent = p.active ? `Speaking: ${p.name ?? "-"}${p.presenter ? `  |  Presenting: ${p.presenter}` : ""}` : "";
+});

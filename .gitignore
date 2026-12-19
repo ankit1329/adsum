@@ -9,3 +9,5 @@ app/src-tauri/target-meet/
 app/src-tauri/target-cost/
 app/src-tauri/target-screen/
 app/src-tauri/target-diag/
+app/src-tauri/target-hints/
+app/src-tauri/target-wire/

@@ -54,7 +54,7 @@ const counts = {};
 ev.forEach((e) => (counts[e.kind] = (counts[e.kind] ?? 0) + 1));
 Object.entries(counts).sort((a, b) => b[1] - a[1]).forEach(([k, n]) => out.push(`${String(n).padStart(7)}  ${k}`));
 
-const starts = by("app_start");
+const starts = ev.filter((e) => e.kind === "app_start" || e.kind === "debug_on");
 if (starts.length) {
   h("App starts");
   starts.forEach((e) => out.push(`${e.ts}  v${e.sys?.version} git ${e.sys?.git}  Windows ${e.sys?.windows}  ${e.sys?.cpu}  ${e.sys?.cores} cores  ${e.sys?.ram_mb} MB RAM`));
@@ -97,14 +97,32 @@ if (snr.length) {
 
 h("Ask");
 const asks = ev.filter((e) => e.kind === "ask");
-if (!asks.length) out.push("no ask events (call sites for ask are wired separately)");
+if (!asks.length) out.push("no ask events");
 else {
   const ms = asks.map((e) => e.ms_total ?? e.latency_ms ?? e.ms_taken).filter(Number.isFinite);
   out.push(`${asks.length} asks; latency avg ${f(avg(ms), 0)} ms p95 ${f(pct(ms, 0.95), 0)} ms`);
   const cost = asks.map((e) => e.cost_usd).filter(Number.isFinite);
   if (cost.length) out.push(`cost total $${f(cost.reduce((a, b) => a + b, 0), 4)}`);
+  const rd = asks.reduce((a, e) => a + (e.cache_read ?? 0), 0), inp = asks.reduce((a, e) => a + (e.input_tokens ?? 0), 0);
+  if (inp) out.push(`tokens in ${inp} (cache hit ${f((rd / inp) * 100, 0)}%), out ${asks.reduce((a, e) => a + (e.output_tokens ?? 0), 0)}; image dropped ${asks.filter((e) => e.image_dropped).length}; stop reasons ${JSON.stringify(Object.fromEntries([...new Set(asks.map((e) => e.stop_reason))].map((r) => [r, asks.filter((e) => e.stop_reason === r).length])))}`);
+  const src = (k) => asks.filter((e) => e.sources?.[k]).length;
+  out.push(`sources used: screen text ${src("screen_text")} (UIA ${asks.filter((e) => e.sources?.screen_text?.src === "UI Automation").length}, OCR ${asks.filter((e) => e.sources?.screen_text?.src === "OCR").length}), image ${src("image")}, camera ${src("camera")}, files ${asks.filter((e) => e.sources?.files_chars != null).length}, transcript ${asks.filter((e) => e.sources?.transcript_lines > 0).length}, summary ${src("summary")}`);
   asks.slice(-5).forEach((e) => out.push(`${t(e)} ${JSON.stringify({ ...e, ts: undefined, ms: undefined, kind: undefined })}`));
 }
+
+h("Vision / files / budget / condense");
+const vis = by("vision");
+if (vis.length) {
+  const live = vis.filter((e) => !e.blocked);
+  out.push(`vision: ${vis.length} reads (${vis.length - live.length} blocked); source uia ${live.filter((e) => e.source === "uia").length}, ocr ${live.filter((e) => e.source === "ocr").length}; ms avg ${f(avg(live.map((e) => e.took_ms)), 0)} p95 ${f(pct(live.map((e) => e.took_ms), 0.95), 0)}; chars uia avg ${f(avg(live.map((e) => e.uia_chars)), 0)} ocr avg ${f(avg(live.map((e) => e.ocr_chars)), 0)}`);
+}
+const bl = by("blocked");
+if (bl.length) out.push(`blocked hits: ${bl.length} (${[...new Set(bl.map((e) => e.app_class))].join(", ")})`);
+const fl = by("file");
+if (fl.length) out.push(`files: ${fl.length} (${fl.filter((e) => e.resolved).length} resolved, ${fl.filter((e) => e.truncated).length} truncated; kinds ${[...new Set(fl.map((e) => e.ftype))].join(", ")})`);
+by("budget").forEach((e) => out.push(`${t(e)} budget ${f(e.pct, 0)}%${e.exhausted ? " EXHAUSTED" : ""}${e.refused ? " (ask refused)" : ""}`));
+const cd = by("condense");
+if (cd.length) out.push(`condense: ${cd.length} passes, ${cd.reduce((a, e) => a + e.lines_in, 0)} lines in, summary ${f(avg(cd.map((e) => e.summary_chars)), 0)} chars avg, ${f(avg(cd.map((e) => e.took_ms)), 0)} ms avg, $${f(cd.reduce((a, e) => a + (e.cost_usd ?? 0), 0), 4)}`);
 
 h("Memory (private MB)");
 const mem = [...by("memory").map((e) => e.private_mb), ...by("stt_load").map((e) => e.private_mb)].filter(Number.isFinite);

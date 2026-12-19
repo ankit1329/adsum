@@ -106,6 +106,7 @@ pub fn summary(budget: f64) -> Value {
 pub fn check_budget(budget: f64) -> Result<(), String> {
     let m = month_spend();
     if m >= budget {
+        crate::diag::event("budget", serde_json::json!({"pct": if budget > 0.0 { m / budget * 100.0 } else { 100.0 }, "exhausted": true, "refused": true}));
         return Err(format!("Monthly budget reached: ${m:.2} spent of ${budget:.0}. Raise the budget in Settings to keep asking."));
     }
     Ok(())

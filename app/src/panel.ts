@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import "./diagpanel";
+import "./hints";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 type Flags = { mic: boolean; sys: boolean; screen: boolean; camera: boolean; files: boolean };

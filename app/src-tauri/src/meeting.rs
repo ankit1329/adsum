@@ -914,12 +914,13 @@ fn ensure_glow(gen: u64) {
     }
     let _ = std::thread::Builder::new().name("meeting-glow".into()).spawn(move || {
         let mut names: HashMap<String, String> = HashMap::new();
+        let mut gate: Option<(Instant, bool)> = None;
         while alive(gen) {
             if !GLOW_WANTED.load(Ordering::Relaxed) {
                 break;
             }
             let hwnd = ACTIVE_HWND.load(Ordering::Relaxed);
-            if hwnd != 0 {
+            if hwnd != 0 && glow_allowed(hwnd, &mut gate) {
                 if let Some(img) = capture_hwnd(hwnd) {
                     let rects = detect_highlights(&img);
                     let mut spk = vec![];
@@ -951,6 +952,25 @@ fn ensure_glow(gen: u64) {
         }
         sh().lock().glow_running = false;
     });
+}
+
+/// Block-list check for the glow fallback capture (re-evaluated every 5 s: settings are read from disk).
+fn glow_allowed(hwnd: isize, gate: &mut Option<(Instant, bool)>) -> bool {
+    if let Some((at, ok)) = gate {
+        if at.elapsed() < Duration::from_secs(5) {
+            return *ok;
+        }
+    }
+    let list = crate::tiering::Settings::load().block_list;
+    let ok = match xcap::Window::all().ok().and_then(|ws| ws.into_iter().find(|w| w.id() as isize == hwnd)) {
+        Some(w) => !crate::guard::is_blocked(&list, w.app_name(), w.title()),
+        None => false,
+    };
+    if !ok {
+        crate::diag::event("blocked", serde_json::json!({"app_class": crate::screentext::class_of(hwnd), "where": "glow"}));
+    }
+    *gate = Some((Instant::now(), ok));
+    ok
 }
 
 /// In-memory capture of one window (matched by its HWND), no files.

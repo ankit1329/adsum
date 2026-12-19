@@ -9,7 +9,7 @@ pub fn system_prompt(user: &str, assistant: &str, glossary: &str) -> String {
     let mut t = format!(
         "You are {assistant}, a live desktop assistant. Answer briefly and directly from the provided senses \
 (screen text and image, camera frame, recent transcript, and files). If the senses do not contain the answer, say so.\n\n\
-Transcript lines look like [HH:MM:SS Label] text (UTC clock times); the label is Me (the user's microphone), Them (system audio: all remote people mixed into one stream) or a speaker name. An earlier part of a long session may appear as a condensed summary. \
+Transcript lines look like [HH:MM:SS Label] text (local clock times; the session context states the UTC offset); the label is Me (the user's microphone), Them (system audio: all remote people mixed into one stream) or a speaker name. An earlier part of a long session may appear as a condensed summary. \
 Transcripts come from local speech recognition and may misspell names and terms; correct them from context and the glossary below. \
 When referring to remote people, use names visible on screen (participant tiles, captions, speaker highlight) when it is clear who spoke; \
 otherwise say Person 1, Person 2, and so on, or use whatever cue is available (for example 'the presenter'). Never guess a name."
@@ -37,6 +37,9 @@ pub fn set_key(k: &str) -> Result<(), String> {
 pub struct Senses {
     pub screen_title: Option<String>,
     pub ocr: Option<String>,
+    /// Where `ocr` came from: "OCR" (when empty) or "UI Automation".
+    pub screen_src: String,
+    pub image_dropped: bool,
     pub screen_jpeg: Option<Vec<u8>>,
     pub camera_jpeg: Option<Vec<u8>>,
     /// Stable session context (summary + older lines), cached; append-only between asks.
@@ -91,7 +94,7 @@ pub fn build_body(question: &str, s: &Senses) -> Value {
         c.push(json!({"type":"text","text":ctx,"cache_control":{"type":"ephemeral"}}));
     }
     if let Some(ocr) = &s.ocr {
-        c.push(json!({"type":"text","text":format!("[Screen text via OCR, window: {}]\n{}", s.screen_title.clone().unwrap_or_default(), ocr)}));
+        c.push(json!({"type":"text","text":format!("[Screen text via {}, window: {}]\n{}", if s.screen_src.is_empty() { "OCR" } else { &s.screen_src }, s.screen_title.clone().unwrap_or_default(), ocr)}));
     }
     if let Some(j) = &s.screen_jpeg {
         c.push(json!({"type":"text","text":"[Screenshot of the foreground window]"}));
@@ -121,7 +124,38 @@ pub fn build_body(question: &str, s: &Senses) -> Value {
 pub fn send(question: &str, s: Senses) -> Result<AskResult, String> {
     let key = get_key().ok_or("No API key saved. Add it in settings.")?;
     let body = build_body(question, &s);
+    if crate::diag::dev_on() {
+        crate::diag::dev_json("request", &body);
+    }
+    let sources = sources_json(&s);
+    let image_dropped = s.image_dropped;
+    let transcript_sent = [s.transcript_context.clone(), s.transcript.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
     let t0 = std::time::Instant::now();
+    let r = send_inner(&key, &body, s, t0);
+    match &r {
+        Ok((a, stop)) => {
+            crate::diag::event("ask", json!({"ms_total": a.ms, "model": a.model, "input_tokens": a.input_tokens, "output_tokens": a.output_tokens,
+                "cache_read": a.cache_read_tokens, "cache_write": a.cache_write_tokens, "cost_usd": a.cost_usd, "sources": sources,
+                "image_dropped": image_dropped, "stop_reason": stop, "notes": a.notes}));
+            crate::diag::content("ask", json!({"question": question, "answer": a.answer, "transcript_sent": transcript_sent}));
+        }
+        Err(e) => crate::diag::event("ask_error", json!({"err": e})),
+    }
+    r.map(|x| x.0)
+}
+
+fn sources_json(s: &Senses) -> Value {
+    let tl: usize = [&s.transcript_context, &s.transcript].iter().flat_map(|t| t.iter()).map(|t| t.lines().count()).sum();
+    json!({
+        "screen_text": s.ocr.as_ref().map(|t| json!({"src": if s.screen_src.is_empty() { "OCR" } else { &s.screen_src }, "chars": t.chars().count()})),
+        "image": s.screen_jpeg.is_some(), "camera": s.camera_jpeg.is_some(),
+        "files_chars": s.files.as_ref().map(|f| f.chars().count()),
+        "transcript_lines": tl,
+        "summary": s.transcript_context.as_deref().map(|c| c.contains("Session summary")).unwrap_or(false),
+    })
+}
+
+fn send_inner(key: &str, body: &Value, s: Senses, t0: std::time::Instant) -> Result<(AskResult, String), String> {
     let resp = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -136,6 +170,9 @@ pub fn send(question: &str, s: Senses) -> Result<AskResult, String> {
         .map_err(|e| format!("network: {e}"))?;
     let status = resp.status();
     let v: Value = resp.json().map_err(|e| format!("bad response: {e}"))?;
+    if crate::diag::dev_on() {
+        crate::diag::dev_json("response", &v);
+    }
     if !status.is_success() {
         let m = v["error"]["message"].as_str().unwrap_or("unknown error");
         return Err(format!("API {status}: {m}"));
@@ -160,7 +197,7 @@ pub fn send(question: &str, s: Senses) -> Result<AskResult, String> {
     let g = |k: &str| u[k].as_u64().unwrap_or(0);
     let (i, o, cr, cw) = (g("input_tokens"), g("output_tokens"), g("cache_read_input_tokens"), g("cache_creation_input_tokens"));
     notes.push(format!("cache read {cr} / write {cw} tok (uncached input {i})"));
-    Ok(AskResult {
+    Ok((AskResult {
         answer,
         input_tokens: i + cr + cw,
         output_tokens: o,
@@ -171,7 +208,7 @@ pub fn send(question: &str, s: Senses) -> Result<AskResult, String> {
         ms: t0.elapsed().as_millis(),
         model: v["model"].as_str().unwrap_or("").into(),
         notes,
-    })
+    }, stop.to_string()))
 }
 
 #[cfg(test)]

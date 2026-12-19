@@ -75,10 +75,15 @@ pub struct Settings {
     pub debug_content: bool,
     /// diagnostics: developer capture (raw audio, frames, texts, requests); implies the other two
     pub developer: bool,
+    /// source hints: notice active meetings / audio and offer the matching senses (metadata only)
+    pub hints: bool,
+    /// "off" | "hint" | "auto"
+    pub hint_meeting: String,
+    pub hint_audio: String,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false }
+        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint".into(), hint_audio: "hint".into() }
     }
 }
 impl Settings {

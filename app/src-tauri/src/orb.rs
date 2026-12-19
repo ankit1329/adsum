@@ -20,6 +20,10 @@ static DRAGGED: AtomicBool = AtomicBool::new(false);
 static CUR: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 static ORG: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 const WM_SET_STATE: u32 = WM_APP + 1;
+const WM_SET_HINT: u32 = WM_APP + 2;
+static HINT: AtomicBool = AtomicBool::new(false);
+static PULSE: AtomicBool = AtomicBool::new(false);
+static CUR_IMG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 macro_rules! png {
     ($n:literal) => {
@@ -51,6 +55,19 @@ pub fn set(name: &str) {
     if h != 0 {
         unsafe {
             let _ = PostMessageW(hwnd(), WM_SET_STATE, WPARAM(i), LPARAM(0));
+        }
+    }
+}
+
+/// Show or hide the soft pulsing "hint" badge (a source is active while its sense is off).
+pub fn set_hint(on: bool) {
+    if HINT.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    let h = HWND_RAW.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(hwnd(), WM_SET_HINT, WPARAM(on as usize), LPARAM(0));
         }
     }
 }
@@ -164,6 +181,24 @@ unsafe fn draw(h: HWND, name: &str) {
                     }
                 }
             }
+            if HINT.load(Ordering::Relaxed) {
+                // soft amber badge, bottom right; the halo breathes with PULSE
+                let (cx, cy, r) = (w as f32 * 0.8, hh as f32 * 0.8, w as f32 * 0.13);
+                let halo = r * if PULSE.load(Ordering::Relaxed) { 1.9 } else { 1.45 };
+                for y in 0..hh {
+                    for x in 0..w {
+                        let d = (((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)) as f32).sqrt();
+                        let a: f32 = if d <= r { 1.0 } else if d <= halo { 0.35 * (1.0 - (d - r) / (halo - r)) } else { continue };
+                        let px = &mut dst[((y * w + x) * 4) as usize..][..4];
+                        // premultiplied BGRA of amber (240,184,110) over what is there
+                        let (b, g, rr) = (110.0 * a, 184.0 * a, 240.0 * a);
+                        px[0] = (px[0] as f32 * (1.0 - a) + b) as u8;
+                        px[1] = (px[1] as f32 * (1.0 - a) + g) as u8;
+                        px[2] = (px[2] as f32 * (1.0 - a) + rr) as u8;
+                        px[3] = (px[3] as f32 * (1.0 - a) + 255.0 * a) as u8;
+                    }
+                }
+            }
             let old = SelectObject(mem, bmp);
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let sz = SIZE { cx: w, cy: hh };
@@ -189,7 +224,23 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_SET_STATE => {
+            CUR_IMG.store(wp.0, Ordering::Relaxed);
             draw(h, NAMES.get(wp.0).copied().unwrap_or("idle"));
+            return LRESULT(0);
+        }
+        WM_SET_HINT => {
+            if wp.0 != 0 {
+                SetTimer(h, 77, 900, None);
+            } else {
+                let _ = KillTimer(h, 77);
+            }
+            PULSE.store(false, Ordering::Relaxed);
+            draw(h, NAMES.get(CUR_IMG.load(Ordering::Relaxed)).copied().unwrap_or("idle"));
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == 77 => {
+            PULSE.fetch_xor(true, Ordering::Relaxed);
+            draw(h, NAMES.get(CUR_IMG.load(Ordering::Relaxed)).copied().unwrap_or("idle"));
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {

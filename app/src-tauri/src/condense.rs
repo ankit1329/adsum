@@ -2,7 +2,7 @@
 //!
 //! Context layout for an ask: [system] -> [session context = summary + lines older than STABLE_AGE_S]
 //! (cache breakpoint) -> [volatile: newest lines, screen, camera, files, question].
-//! Lines are rendered with absolute UTC clock times so a rendered line never changes; the stable block
+//! Lines are rendered with absolute local clock times so a rendered line never changes; the stable block
 //! therefore only grows at its end between consecutive asks and the cached prefix keeps hitting.
 use crate::AppState;
 use serde_json::{json, Value};
@@ -36,9 +36,36 @@ pub fn wall_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// "HH:MM:SS" UTC for a unix timestamp.
+/// Local UTC offset in seconds (east positive), measured once per process so rendered lines stay byte-stable.
+/// Derived from GetLocalTime vs GetSystemTime. Tests render in UTC.
+pub fn utc_offset_secs() -> i64 {
+    static OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        if cfg!(test) {
+            return 0;
+        }
+        use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        let (l, u) = unsafe { (GetLocalTime(), GetSystemTime()) };
+        let mut d = (l.wHour as i64 * 60 + l.wMinute as i64) - (u.wHour as i64 * 60 + u.wMinute as i64);
+        if d > 14 * 60 {
+            d -= 24 * 60;
+        } else if d < -12 * 60 {
+            d += 24 * 60;
+        }
+        d * 60
+    })
+}
+
+/// "UTC+05:30" style label for the session context header.
+pub fn offset_label() -> String {
+    let o = utc_offset_secs();
+    let (sign, a) = if o < 0 { ('-', -o) } else { ('+', o) };
+    format!("UTC{sign}{:02}:{:02}", a / 3600, a % 3600 / 60)
+}
+
+/// "HH:MM:SS" local wall-clock time for a unix timestamp.
 pub fn clock(wall: u64) -> String {
-    let s = wall % 86400;
+    let s = (wall as i64 + utc_offset_secs()).rem_euclid(86400) as u64;
     format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
 }
 
@@ -69,10 +96,10 @@ pub fn split_context(summary: &str, lines: &[RLine], now: u64) -> (Option<String
         stable += &format!("[Session summary of earlier conversation (condensed)]\n{}\n", summary.trim());
     }
     if n > 0 {
-        stable += &format!("[Session transcript, times UTC]\n{}", render_lines(&lines[..n]));
+        stable += &format!("[Session transcript, times are local, {}]\n{}", offset_label(), render_lines(&lines[..n]));
     }
     let vol = if n < lines.len() {
-        Some(format!("[Recent transcript, times UTC; now is {}]\n{}", clock(now), render_lines(&lines[n..])))
+        Some(format!("[Recent transcript, times are local, {}; now is {}]\n{}", offset_label(), clock(now), render_lines(&lines[n..])))
     } else {
         None
     };
@@ -111,7 +138,7 @@ drop filler and small talk. Use the speaker labels as given. Output only the sum
     })
 }
 
-fn call_haiku(summary: &str, lines: &str) -> Result<String, String> {
+fn call_haiku(summary: &str, lines: &str) -> Result<(String, f64), String> {
     let key = crate::ask::get_key().ok_or("no key")?;
     let resp = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -144,7 +171,8 @@ fn call_haiku(summary: &str, lines: &str) -> Result<String, String> {
     if out.trim().is_empty() {
         return Err("empty summary".into());
     }
-    Ok(out.chars().take(SUMMARY_MAX_CHARS).collect())
+    let cost = crate::usage::cost_model(HAIKU, g("input_tokens"), g("output_tokens"), g("cache_read_input_tokens"), g("cache_creation_input_tokens"));
+    Ok((out.chars().take(SUMMARY_MAX_CHARS).collect(), cost))
 }
 
 /// Drop oldest lines beyond the hard cap (lines_chars oldest first); returns how many to drop.
@@ -177,15 +205,23 @@ fn pass(st: &Arc<AppState>, backoff_until: &mut std::time::Instant) {
     let Some(n) = plan_condense(summary.len(), &chars) else { return };
     let can = std::time::Instant::now() >= *backoff_until && crate::usage::check_budget(budget).is_ok();
     if can {
-        match call_haiku(&summary, &render_lines(&rl[..n])) {
-            Ok(new) => {
+        let lines_txt = render_lines(&rl[..n]);
+        let t0 = std::time::Instant::now();
+        let res = call_haiku(&summary, &lines_txt);
+        let ms = t0.elapsed().as_millis();
+        match res {
+            Ok((new, cost)) => {
+                crate::diag::event("condense", serde_json::json!({"lines_in": n, "chars_in": lines_txt.chars().count(), "summary_chars": new.chars().count(), "took_ms": ms, "cost_usd": cost}));
                 let upto = last_seq[n - 1];
                 let mut t = st.transcript.lock(); // same lock order as ask: transcript, then summary
                 *st.summary.lock() = new;
                 t.retain(|l| l.seq > upto);
                 return;
             }
-            Err(_) => *backoff_until = std::time::Instant::now() + Duration::from_secs(120),
+            Err(e) => {
+                crate::diag::event("condense_error", serde_json::json!({"lines_in": n, "took_ms": ms, "err": e}));
+                *backoff_until = std::time::Instant::now() + Duration::from_secs(120);
+            }
         }
     }
     // fallback: keep the newest lines within the cap

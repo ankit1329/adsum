@@ -109,6 +109,9 @@ pub fn grab() -> Result<Frame, String> {
     let ocr_text = ocr(&img).unwrap_or_else(|e| format!("(OCR failed: {e})"));
     let ocr_ms = t1.elapsed().as_millis();
     let (reduced, jpeg) = reduce_jpeg(&img, 1280, 75)?;
+    if crate::diag::dev_on() {
+        crate::diag::dev_blob("frame", "jpg", &jpeg);
+    }
     Ok(Frame {
         title,
         app,

@@ -34,5 +34,9 @@ pub fn read(path: &str) -> FileItem {
             item.text = Some(String::from_utf8_lossy(&buf).into_owned());
         }
     }
+    crate::diag::event("file", serde_json::json!({"ftype": item.kind, "size": item.size, "truncated": item.truncated, "resolved": item.text.is_some()}));
+    if crate::diag::dev_on() {
+        crate::diag::dev_json("file-text", &serde_json::json!({"name": item.name, "text": item.text}));
+    }
     item
 }

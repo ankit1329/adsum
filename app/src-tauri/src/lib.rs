@@ -8,6 +8,7 @@ mod tiering;
 mod usage;
 mod files;
 mod guard;
+mod hints;
 mod screentext;
 mod winfile;
 mod meeting;
@@ -277,6 +278,14 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
                     _ => s.developer = v,
                 }
             }
+            "hints" => s.hints = value.as_bool().ok_or("hints must be a bool")?,
+            "hint_meeting" | "hint_audio" => {
+                let v = value.as_str().unwrap_or("");
+                if !matches!(v, "off" | "hint" | "auto") {
+                    return Err("must be off, hint or auto".into());
+                }
+                if key == "hint_meeting" { s.hint_meeting = v.into() } else { s.hint_audio = v.into() }
+            }
             "budget_usd" => {
                 let v = value.as_f64().ok_or("budget_usd must be a number")?;
                 if !(1.0..=10000.0).contains(&v) {
@@ -287,6 +296,9 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
             _ => return Err(format!("unknown setting {key}")),
         }
         s.save();
+    }
+    if key.starts_with("hint") {
+        hints::apply(&app, &st);
     }
     if key == "tier" {
         engine::apply_tier_setting(&Some(app.clone()), &st);
@@ -393,6 +405,9 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
         if let Some(b) = camera_jpeg_b64 {
             if let Ok(j) = base64::engine::general_purpose::STANDARD.decode(b) {
                 s.notes.push(format!("camera frame {} KB", j.len() / 1024));
+                if diag::dev_on() {
+                    diag::dev_blob("camera", "jpg", &j);
+                }
                 s.camera_jpeg = Some(j);
             }
         }
@@ -455,6 +470,11 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
     }
     let r = r.map(|mut a| {
         a.usage = Some(usage::summary(st.settings.lock().budget_usd));
+        if let Some(u) = &a.usage {
+            if u["exhausted"] == true {
+                diag::event("budget", json!({"pct": u["pct"], "exhausted": true}));
+            }
+        }
         a
     });
     *st.last_answer.lock() = match &r {
@@ -497,6 +517,10 @@ pub fn run() {
         meeting::probe_once();
         return;
     }
+    if std::env::args().any(|a| a == "--hints-probe") {
+        hints::probe();
+        return;
+    }
     if std::env::args().any(|a| a == "--screen-probe") {
         screentext::probe();
         return;
@@ -532,7 +556,7 @@ pub fn run() {
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
             set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask,
-            diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export
+            hints::get_hint, hints::hint_accept, hints::hint_snooze, diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export
         ])
         .setup(move |app| {
             let h = app.handle().clone();
@@ -564,6 +588,7 @@ pub fn run() {
                 .build(app)?;
             orb::start(h.clone(), "idle");
             condense::spawn(state.clone());
+            hints::apply(&h, &state);
             // levels at ~10 Hz
             let (h3, st4) = (h.clone(), state.clone());
             std::thread::spawn(move || loop {

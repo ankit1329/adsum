@@ -240,6 +240,8 @@ pub fn gather(app: &AppHandle, block_list: &str, last_hash: &Mutex<Option<u64>>,
     let (title, appname, hwnd) = (w.title().to_string(), w.app_name().to_string(), w.id() as isize);
     if guard::is_blocked(block_list, &appname, &title) {
         let _ = app.emit("blocked", json!({"what": "Blocked app"}));
+        crate::diag::event("blocked", json!({"app_class": class_of(hwnd)}));
+        crate::diag::event("vision", json!({"source": null, "uia_chars": 0, "ocr_chars": 0, "took_ms": t_all.elapsed().as_millis(), "blocked": true}));
         s.notes.push("screen: blocked app, nothing read".into());
         return;
     }
@@ -254,10 +256,13 @@ pub fn gather(app: &AppHandle, block_list: &str, last_hash: &Mutex<Option<u64>>,
     s.screen_title = Some(format!("{title} ({appname})"));
     let mut anchor: Option<String> = None;
     let mut uia_truncated = false;
+    let mut ocr_chars = 0usize;
+    let mut image_dropped = false;
 
     match (&uia, source) {
         (Some(Ok(u)), Source::Uia) => {
-            s.ocr = Some(format!("(read from the app's UI text via UI Automation, not OCR{})\n{}", if u.truncated { "; document longer than shown, this is the visible part" } else { "" }, u.text));
+            s.ocr = Some(if u.truncated { format!("(document longer than shown; this is the visible part)\n{}", u.text) } else { u.text.clone() });
+            s.screen_src = "UI Automation".into();
             s.notes.push(format!("screen text: UI Automation ({}) {} chars in {} ms{}", u.method, uia_chars, u.ms, if u.truncated { ", truncated" } else { "" }));
             anchor = Some(u.text.clone());
             uia_truncated = u.truncated;
@@ -281,6 +286,8 @@ pub fn gather(app: &AppHandle, block_list: &str, last_hash: &Mutex<Option<u64>>,
                 if guard::is_blocked(block_list, &f.app, &f.title) {
                     // the foreground changed to a blocked app between the checks: drop everything
                     let _ = app.emit("blocked", json!({"what": "Blocked app"}));
+                    crate::diag::event("blocked", json!({"app_class": class_of(hwnd)}));
+                    crate::diag::event("vision", json!({"source": null, "uia_chars": uia_chars, "ocr_chars": 0, "took_ms": t_all.elapsed().as_millis(), "blocked": true}));
                     s.ocr = None;
                     s.screen_title = None;
                     s.files = None;
@@ -295,8 +302,11 @@ pub fn gather(app: &AppHandle, block_list: &str, last_hash: &Mutex<Option<u64>>,
                 }
                 if source == Source::Ocr {
                     s.ocr = Some(f.ocr.clone());
+                    s.screen_src = "OCR".into();
+                    ocr_chars = f.ocr.chars().count();
                     s.notes.push(format!("OCR {} chars in {} ms", f.ocr.len(), f.ocr_ms));
                 }
+                image_dropped = drop_img;
                 if drop_img {
                     s.notes.push("screen image dropped: OCR text is enough for this question".into());
                 } else if unchanged {
@@ -329,13 +339,26 @@ pub fn gather(app: &AppHandle, block_list: &str, last_hash: &Mutex<Option<u64>>,
             Ok(p) => match winfile::read_for_model(&p, anchor.as_deref()) {
                 Ok((text, note)) => {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    crate::diag::event("file", json!({"ftype": p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default(), "size": std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0), "truncated": note.contains("trunc"), "resolved": true, "origin": "on_screen"}));
+                    if crate::diag::dev_on() {
+                        crate::diag::dev_json("file-text", &json!({"name": name, "note": note, "text": text}));
+                    }
                     note_file(s, format!("--- file open on screen: {name} ({note})\n{text}\n"));
                     s.notes.push(format!("file on screen read from disk: {note}"));
                 }
                 Err(e) => s.notes.push(format!("file on screen not read: {e}")),
             },
-            Err(e) => s.notes.push(format!("file on screen not resolved: {e}")),
+            Err(e) => {
+                crate::diag::event("file", json!({"ftype": null, "size": 0, "truncated": false, "resolved": false, "origin": "on_screen", "err": e}));
+                s.notes.push(format!("file on screen not resolved: {e}"));
+            }
         }
+    }
+    s.image_dropped = image_dropped;
+    let src = if source == Source::Uia && anchor.is_some() { "uia" } else { "ocr" };
+    crate::diag::event("vision", json!({"source": src, "image": s.screen_jpeg.is_some(), "uia_chars": uia_chars, "ocr_chars": ocr_chars, "took_ms": t_all.elapsed().as_millis(), "blocked": false}));
+    if crate::diag::dev_on() {
+        crate::diag::dev_json("screen-text", &json!({"title": s.screen_title, "src": s.screen_src, "text": s.ocr}));
     }
     s.notes.push(format!("screen sense {} ms total", t_all.elapsed().as_millis()));
 }

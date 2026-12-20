@@ -22,3 +22,4 @@ app/src-tauri/target-auto/
 app/src-tauri/target-sttw/
 .claude/
 dist/
+app/src-tauri/target-hyg/

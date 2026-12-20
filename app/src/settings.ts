@@ -108,6 +108,7 @@ $("main").innerHTML = [
     `<div id="offer"></div><div class="grp">
       ${row("Your name", "Speech recognition often mishears names; this one it gets right.", `<input id="uname" class="w200" placeholder="Your name" />`)}
       ${row("Assistant name", "What it calls itself. After a rename you can switch to a matching summon shortcut.", `<input id="aname" class="w200" placeholder="Adsum" />`)}
+      ${row("Start with Windows", "Launches Adsum quietly when you sign in (just the orb). If you move the program file, it updates the entry the next time it runs.", sw("startwin"))}
       ${row("Quick actions", "One per line. Alt+1 to Alt+6 run them from the surface; they also show as chips in a new chat.", "", "col")}
       <div class="row" style="border-top:0;padding-top:0"><textarea id="qa" rows="5" spellcheck="true"></textarea></div>
       ${msgRow}
@@ -163,6 +164,10 @@ $("main").innerHTML = [
       ${row("Block list", "One app or window-title pattern per line; # starts a comment. Matching windows are never read or captured.", "", "col")}
       <div class="row" style="border-top:0;padding-top:0"><textarea id="blocklist" rows="7" spellcheck="false"></textarea></div>
       ${msgRow}
+    </div>
+    <div class="grp">
+      <div class="row"><div class="lab"><b>Wipe all Adsum data</b><small>Removes everything Adsum stored on this PC and quits. Unused speech models and old caches already clean themselves up.</small></div><button class="btn danger" id="wipe">Wipe all data...</button></div>
+      <div class="row col" id="wipebox" hidden><div class="lab"><b>This permanently removes:</b></div><ul id="wipelist" style="margin:6px 0 10px 18px;padding:0"></ul><div class="btns"><button class="btn danger" id="wipego">Wipe and quit</button><button class="btn ghost" id="wipeno">Cancel</button></div><div class="msg" id="wipemsg"></div></div>
     </div>`,
   ),
   section(
@@ -264,6 +269,7 @@ async function load() {
   $<HTMLInputElement>("hints").checked = s.hints;
   $<HTMLSelectElement>("hint_meeting").value = s.hint_meeting;
   $<HTMLSelectElement>("hint_audio").value = s.hint_audio;
+  $<HTMLInputElement>("startwin").checked = !!(s as any).start_with_windows;
   $<HTMLInputElement>("memon").checked = s.memory;
   $<HTMLInputElement>("memdays").value = String(s.memory_days);
   $<HTMLInputElement>("dbg").checked = s.debug;
@@ -293,6 +299,23 @@ function posLine(free: boolean) {
   $("posline").textContent = free ? "You placed the surface; it stays there on each monitor." : "Follows the orb. Drag the surface anywhere to place it.";
   $<HTMLButtonElement>("reattach").disabled = !free;
 }
+
+bindSwitch("startwin", "start_with_windows");
+$("wipe").addEventListener("click", async () => {
+  const p = await invoke<{ items: string[]; dry_run: boolean }>("wipe_preview").catch(() => ({ items: [] as string[], dry_run: false }));
+  $("wipelist").innerHTML = p.items.map((i) => `<li>${esc(i)}</li>`).join("");
+  $("wipebox").hidden = false;
+});
+$("wipeno").addEventListener("click", () => ($("wipebox").hidden = true));
+$("wipego").addEventListener("click", async () => {
+  $("wipemsg").textContent = "";
+  try {
+    await invoke("wipe_all_data");
+    $("wipemsg").textContent = "Wiping. Adsum is closing.";
+  } catch (e) {
+    $("wipemsg").textContent = err(e);
+  }
+});
 
 bindText("uname", "user_name");
 bindText("aname", "assistant_name", async (v) => {

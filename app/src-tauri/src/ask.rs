@@ -35,6 +35,13 @@ pub fn set_key(k: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Remove the key from Windows Credential Manager (wipe).
+pub fn delete_key() {
+    if let Ok(e) = keyring::Entry::new("Adsum", "anthropic_api_key") {
+        let _ = e.delete_credential();
+    }
+}
+
 /// Prior chat turns as sent to the model: (compact user text, assistant text) pairs plus a folded summary of older ones.
 #[derive(Default, Clone)]
 pub struct Hist {

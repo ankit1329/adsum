@@ -1066,6 +1066,7 @@ unsafe extern "system" fn hit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let _ = AppendMenuW(m, MF_STRING, 2, w!("Pause all senses"));
                 let _ = AppendMenuW(m, MF_STRING, 5, w!("Settings"));
                 let _ = AppendMenuW(m, MF_STRING, 4, w!("Export diagnostics..."));
+                let _ = AppendMenuW(m, MF_STRING, 6, w!("Wipe all Adsum data..."));
                 let _ = AppendMenuW(m, MF_STRING, 3, w!("Quit"));
                 let (cx, cy) = cursor();
                 let _ = SetForegroundWindow(h);
@@ -1081,6 +1082,7 @@ unsafe extern "system" fn hit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         3 => app.exit(0),
                         4 => crate::diag::open_export(app),
                         5 => crate::panel::open_settings(app, None),
+                        6 => crate::hygiene::confirm_and_wipe(app),
                         _ => {}
                     }
                 }

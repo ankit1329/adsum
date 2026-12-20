@@ -96,6 +96,9 @@ fn load_into_slot(app: &App, st: &Arc<AppState>, path: std::path::PathBuf, tier:
             let had_old = old.is_some();
             drop(old);
             st.eng.lock().current = tier;
+            if let Some(t) = tier {
+                crate::hygiene::touch(t);
+            }
             eprintln!("[stt] loaded {name} in {secs:.2}s{}", if had_old { " (replaced previous)" } else { "" });
             crate::diag::event("stt_load", serde_json::json!({"model": name, "tier": tier.map(|t| t.id()), "load_s": (secs * 100.0).round() / 100.0, "replaced": had_old, "private_mb": crate::diag::private_mb()}));
             set_status(app, st, format!("STT: {name}"));
@@ -273,6 +276,7 @@ pub(crate) fn recheck(app: &App, st: &Arc<AppState>) -> (Vec<(&'static str, Stri
         start_download(app, st, Tier::Parakeet);
         return (vec![], Some("re-check skipped: accurate model is downloading".into()));
     };
+    crate::hygiene::touch(Tier::Parakeet);
     let t = Instant::now();
     let mut wins: Vec<(&'static str, Vec<f32>)> = vec![];
     for (who, ch, on) in [("Me", &st.mic, f.mic), ("Them", &st.sys, f.sys)] {

@@ -26,6 +26,7 @@ mod mock;
 mod ptt;
 mod fonts;
 mod autopilot;
+mod hygiene;
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -349,6 +350,11 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
             }
             "autopilot" => s.autopilot = value.as_bool().ok_or("autopilot must be a bool")?,
             "autopilot_smart" => s.autopilot_smart = value.as_bool().ok_or("autopilot_smart must be a bool")?,
+            "start_with_windows" => {
+                let v = value.as_bool().ok_or("start_with_windows must be a bool")?;
+                hygiene::set_run(v)?;
+                s.start_with_windows = v;
+            }
             "autopilot_level" => {
                 let v = value.as_str().unwrap_or("");
                 if !matches!(v, "gentle" | "balanced" | "strict") {
@@ -688,6 +694,9 @@ pub fn run() {
         let s = state.settings.lock();
         diag::apply(s.debug, s.debug_content, s.developer);
     }
+    // --background (start with Windows): the orb is the only thing that ever opens at launch, so nothing extra to suppress
+    diag::event("startup", json!({"background": std::env::args().any(|a| a == "--background")}));
+    hygiene::startup(&state); // cache cap + old models + Run-value sync, before any webview exists
     tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -702,7 +711,7 @@ pub fn run() {
             set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask, thread::get_thread, thread::new_chat,
             panel::set_hotkey, panel::hotkey_table, panel::suggest_hotkey_for_name, panel::take_focus_ask,
             memory::memory_info, memory::memory_delete, memory::memory_forget_all, hints::get_hint, hints::hint_accept, hints::hint_snooze, diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export,
-            panel::surface_size, panel::surface_peek, panel::surface_state, panel::surface_reattach, panel::open_settings_window, panel::insert_into_app, panel::surface_open, panel::resume_senses, fonts::list_fonts, autopilot::autopilot_state, autopilot::autopilot_info, autopilot::autopilot_pin, autopilot::autopilot_snooze, autopilot::autopilot_stop_all,
+            panel::surface_size, panel::surface_peek, panel::surface_state, panel::surface_reattach, panel::open_settings_window, panel::insert_into_app, panel::surface_open, panel::resume_senses, fonts::list_fonts, autopilot::autopilot_state, autopilot::autopilot_info, autopilot::autopilot_pin, autopilot::autopilot_snooze, autopilot::autopilot_stop_all, hygiene::wipe_preview, hygiene::wipe_all_data,
             ctx::preview_context, ctx::ctx_pin, ctx::ctx_remove_file, ctx::ctx_after_ask, ctx::ctx_new_chat, ctx::chat_continue, chats::chat_list, chats::chat_get, chats::chat_delete
         ])
         .setup(move |app| {
@@ -716,6 +725,7 @@ pub fn run() {
                     &MenuItem::with_id(app, "show", "Ask Adsum", true, None::<&str>)?,
                     &MenuItem::with_id(app, "pause", "Pause all", true, None::<&str>)?,
                     &MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?,
+                    &MenuItem::with_id(app, "wipe", "Wipe all Adsum data...", true, None::<&str>)?,
                     &MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?,
                 ],
             )?;
@@ -729,6 +739,7 @@ pub fn run() {
                     "show" => toggle_panel(app),
                     "pause" => pause_all(app, &st2),
                     "settings" => panel::open_settings(app, None),
+                    "wipe" => hygiene::confirm_and_wipe(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -736,6 +747,7 @@ pub fn run() {
             orb::start(h.clone(), "idle");
             condense::spawn(state.clone());
             memory::spawn(state.clone());
+            hygiene::spawn_daily(state.clone());
             hints::apply(&h, &state);
             // levels at ~10 Hz
             let (h3, st4) = (h.clone(), state.clone());

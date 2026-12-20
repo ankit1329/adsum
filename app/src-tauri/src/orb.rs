@@ -83,7 +83,14 @@ fn hover_changed(on: bool) {
     if let Some(app) = APP.get() {
         use tauri::Emitter;
         let _ = app.emit("orb-hover", on);
+        crate::panel::orb_hover(app, on);
     }
+}
+
+static AUTO: AtomicBool = AtomicBool::new(false);
+/// Auto mode is managing senses: a small teal badge (static: no animation loop) at the top left of the orb.
+pub fn set_auto(on: bool) {
+    flag(&AUTO, on);
 }
 
 // logical design size of the orb window and the pre-rendered scales (72 * 1, 1.5, 2, 3)
@@ -162,15 +169,149 @@ pub fn set_level(v: f32) {
     LEVEL_AT.store(now_ms(), Ordering::Relaxed);
 }
 
-/// Orb rectangle (left, top, right, bottom) in physical pixels.
+/// Orb "home" rectangle (left, top, right, bottom) in physical pixels: where it sits when not docked away
+/// (surfaces anchor here even while the orb is tucked into the screen edge or hidden).
 pub fn rect() -> Option<(i32, i32, i32, i32)> {
     if HWND_RAW.load(Ordering::Relaxed) == 0 {
         return None;
     }
     let mut r = RECT::default();
     unsafe { GetWindowRect(hwnd(), &mut r).ok()? };
+    let sz = r.right - r.left;
+    let (x, y) = (HOME[0].load(Ordering::Relaxed), HOME[1].load(Ordering::Relaxed));
+    if HOME_SET.load(Ordering::Relaxed) {
+        return Some((x, y, x + sz, y + sz));
+    }
     Some((r.left, r.top, r.right, r.bottom))
 }
+
+// ---------------------------------------------------------------- idle behaviour, click-through
+
+/// 0 = stay, 1 = dock to edge (default), 2 = hidden (hotkey and tray only).
+static IDLE_MODE: AtomicU32 = AtomicU32::new(1);
+static DOCKED: AtomicBool = AtomicBool::new(false);
+static DOCK_ARMED: AtomicBool = AtomicBool::new(false);
+static HOME: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+static HOME_SET: AtomicBool = AtomicBool::new(false);
+const TIMER_DOCK: usize = 2;
+const DOCK_AFTER_MS: u32 = 5000;
+const SLIDE_MS: f32 = 260.0;
+thread_local!(static SLIDE: std::cell::Cell<Option<(i32, i32, i32, i32, u64)>> = const { std::cell::Cell::new(None) });
+
+/// "stay" | "dock" | "hidden"
+pub fn set_idle_mode(mode: &str) {
+    IDLE_MODE.store(match mode { "stay" => 0, "hidden" => 2, _ => 1 }, Ordering::Relaxed);
+    refresh();
+}
+
+fn active() -> bool {
+    BUSY.load(Ordering::Relaxed)
+        || HINT.load(Ordering::Relaxed)
+        || AUDIO.load(Ordering::Relaxed)
+        || SCREEN.load(Ordering::Relaxed)
+        || CAMERA.load(Ordering::Relaxed)
+        || SUMMONED.load(Ordering::Relaxed)
+        || HOVER.load(Ordering::Relaxed)
+        || DOWN.load(Ordering::Relaxed)
+}
+
+fn sliding() -> bool {
+    SLIDE.with(|s| s.get().is_some())
+}
+
+unsafe fn slide_to(h: HWND, x: i32, y: i32) {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    if (r.left, r.top) == (x, y) {
+        return;
+    }
+    SLIDE.with(|s| s.set(Some((r.left, r.top, x, y, now_ms()))));
+    SetTimer(h, TIMER_ANIM, 16, None);
+    TIMER_ON.store(true, Ordering::Relaxed);
+}
+
+/// One animation step of a dock / undock slide (ease-out cubic).
+unsafe fn slide_step(h: HWND) {
+    let Some((fx, fy, tx, ty, t0)) = SLIDE.with(|s| s.get()) else { return };
+    let t = (now_ms().saturating_sub(t0) as f32 / SLIDE_MS).min(1.0);
+    let e = 1.0 - (1.0 - t).powi(3);
+    let (x, y) = (fx + ((tx - fx) as f32 * e).round() as i32, fy + ((ty - fy) as f32 * e).round() as i32);
+    let _ = SetWindowPos(h, HWND::default(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if t >= 1.0 {
+        SLIDE.with(|s| s.set(None));
+    }
+}
+
+/// Tuck into the nearest screen edge (within ~60 px), leaving a slim sliver of the sphere. Only edges with nothing
+/// beyond them (no taskbar, no neighbouring monitor).
+unsafe fn try_dock(h: HWND) {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    let sz = r.right - r.left;
+    let (hx, hy) = (HOME[0].load(Ordering::Relaxed), HOME[1].load(Ordering::Relaxed));
+    let hm = MonitorFromPoint(POINT { x: hx + sz / 2, y: hy + sz / 2 }, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(hm, &mut mi).as_bool() {
+        return;
+    }
+    let (wa, mr) = (mi.rcWork, mi.rcMonitor);
+    let s = sz as f32 / 72.0;
+    let near = (60.0 * s) as i32;
+    let sliver = (14.0 * s) as i32;
+    let off = |u: f32| (sz as f32 * u / 288.0) as i32; // sphere edges inside the sprite
+    let (sl, sr, st, sb) = (hx + off(CX - R), hx + off(CX + R), hy + off(CY - R), hy + off(CY + R));
+    let free = |x: i32, y: i32| MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid();
+    let cy = hy + sz / 2;
+    let cx = hx + sz / 2;
+    let mut best: Option<(i32, i32, i32)> = None; // (distance, x, y)
+    let mut consider = |d: i32, ok: bool, x: i32, y: i32| {
+        if ok && d <= near && best.map(|b| d < b.0).unwrap_or(true) {
+            best = Some((d, x, y));
+        }
+    };
+    consider(wa.right - sr, wa.right == mr.right && free(mr.right + 2, cy), wa.right - sliver - off(CX - R), hy);
+    consider(sl - wa.left, wa.left == mr.left && free(mr.left - 3, cy), wa.left + sliver - off(CX + R), hy);
+    consider(st - wa.top, wa.top == mr.top && free(cx, mr.top - 3), hx, wa.top + sliver - off(CY + R));
+    consider(wa.bottom - sb, wa.bottom == mr.bottom && free(cx, mr.bottom + 2), hx, wa.bottom - sliver - off(CY - R));
+    if let Some((_, x, y)) = best {
+        DOCKED.store(true, Ordering::Relaxed);
+        slide_to(h, x, y);
+    }
+}
+
+unsafe fn undock(h: HWND) {
+    if DOCKED.swap(false, Ordering::Relaxed) {
+        slide_to(h, HOME[0].load(Ordering::Relaxed), HOME[1].load(Ordering::Relaxed));
+    }
+}
+
+/// Called after every state change on the orb thread: visibility by mode, dock countdown, undock when anything
+/// is going on.
+unsafe fn idle_tick(h: HWND) {
+    let mode = IDLE_MODE.load(Ordering::Relaxed);
+    let vis = IsWindowVisible(h).as_bool();
+    if mode == 2 {
+        if vis {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+        let _ = KillTimer(h, TIMER_DOCK);
+        return;
+    } else if !vis {
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    if mode == 1 && !active() {
+        // arm once per idle stretch (refreshes during animations must not keep restarting the countdown)
+        if !DOCKED.load(Ordering::Relaxed) && !sliding() && !DOCK_ARMED.swap(true, Ordering::Relaxed) {
+            SetTimer(h, TIMER_DOCK, DOCK_AFTER_MS, None);
+        }
+    } else {
+        if DOCK_ARMED.swap(false, Ordering::Relaxed) {
+            let _ = KillTimer(h, TIMER_DOCK);
+        }
+        undock(h);
+    }
+}
+
 
 pub fn screen_height() -> i32 {
     unsafe { GetSystemMetrics(SM_CYSCREEN) }
@@ -178,7 +319,11 @@ pub fn screen_height() -> i32 {
 
 pub fn start(app: AppHandle, initial: &'static str) {
     let _ = APP.set(app);
-    set_opacity(crate::tiering::Settings::load().orb_opacity as f32 / 100.0);
+    {
+        let s = crate::tiering::Settings::load();
+        set_opacity(s.orb_opacity as f32 / 100.0);
+        set_idle_mode(&s.orb_idle);
+    }
     let _ = T0.set(Instant::now());
     set(initial);
     // debug probe: ADSUM_ORB_DEMO=busy,audio,screen,camera,hint,paused forces those states
@@ -233,7 +378,7 @@ unsafe fn run() {
         }
     }
     let Ok(h) = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         class,
         w!("Adsum"),
         WS_POPUP,
@@ -254,8 +399,12 @@ unsafe fn run() {
     if want != size {
         resize_keep_center(h, want);
     }
+    set_home(h);
+    if IDLE_MODE.load(Ordering::Relaxed) != 2 {
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    create_hit(hinst.into());
     on_refresh(h);
-    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
         let _ = TranslateMessage(&msg);
@@ -268,6 +417,18 @@ unsafe fn resize_keep_center(h: HWND, new: i32) {
     let _ = GetWindowRect(h, &mut r);
     let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
     let _ = SetWindowPos(h, HWND::default(), cx - new / 2, cy - new / 2, new, new, SWP_NOZORDER | SWP_NOACTIVATE);
+    if !DOCKED.load(Ordering::Relaxed) {
+        set_home(h);
+    }
+}
+
+/// Remember the current position as home (not while docked away).
+unsafe fn set_home(h: HWND) {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    HOME[0].store(r.left, Ordering::Relaxed);
+    HOME[1].store(r.top, Ordering::Relaxed);
+    HOME_SET.store(true, Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------- surface + base sprite
@@ -356,6 +517,7 @@ struct Frame {
     sq: f32,
     pulse: f32, // click pulse progress 0..1, or -1
     dev: bool,
+    auto: bool,
     t: f32,
     energy: f32,
     op: f32,
@@ -401,7 +563,8 @@ fn settled() -> bool {
 }
 
 fn needs_anim() -> bool {
-    BUSY.load(Ordering::Relaxed)
+    sliding()
+        || BUSY.load(Ordering::Relaxed)
         || HINT.load(Ordering::Relaxed)
         || (AUDIO.load(Ordering::Relaxed) && !PAUSED.load(Ordering::Relaxed))
         || !settled()
@@ -626,6 +789,9 @@ fn compose(dst: &mut [u8], base: &[u8], px: i32, f: &Frame) {
     if f.dev {
         badge(dst, px, pxu, CX + 75.0, CY - 63.0, 13.0, RED);
     }
+    if f.auto {
+        badge(dst, px, pxu, CX - 75.0, CY - 63.0, 11.0, TEAL);
+    }
 }
 
 fn frame_now() -> Frame {
@@ -675,6 +841,7 @@ fn frame_now() -> Frame {
         pulse: pulse_progress(),
         op: an.ox.clamp(0.3, 1.0),
         dev: crate::diag::dev_on(),
+        auto: AUTO.load(Ordering::Relaxed),
         t: ts,
         energy: sm.max(breath),
     }
@@ -713,7 +880,10 @@ unsafe fn draw(h: HWND) {
 }
 
 unsafe fn on_refresh(h: HWND) {
+    slide_step(h);
     draw(h);
+    idle_tick(h);
+    sync_hit();
     let need = needs_anim();
     if need {
         let ms = if !settled() { 16 } else if BUSY.load(Ordering::Relaxed) { 33 } else { 50 };
@@ -735,6 +905,13 @@ fn cursor() -> (i32, i32) {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if wp.0 == TIMER_DOCK => {
+            let _ = KillTimer(h, TIMER_DOCK);
+            if IDLE_MODE.load(Ordering::Relaxed) == 1 && !active() && !DOCKED.load(Ordering::Relaxed) {
+                try_dock(h);
+            }
+            return LRESULT(0);
+        }
         WM_REFRESH => {
             on_refresh(h);
             return LRESULT(0);
@@ -753,10 +930,79 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             on_refresh(h);
             return LRESULT(0);
         }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(h, msg, wp, lp)
+}
+
+
+// ---------------------------------------------------------------- hit window
+//
+// The visual orb window is WS_EX_TRANSPARENT: glow, shadow, rings and arcs never catch a click. A second,
+// invisible (alpha 1/255) window with a circular region sits exactly over the sphere and takes the mouse:
+// hover, click, drag and the right-click menu. It follows the orb on every move.
+
+static HIT_RAW: AtomicIsize = AtomicIsize::new(0);
+static HIT_GEOM: [AtomicI32; 3] = [AtomicI32::new(i32::MIN), AtomicI32::new(0), AtomicI32::new(0)];
+
+fn hit() -> HWND {
+    HWND(HIT_RAW.load(Ordering::Relaxed) as *mut c_void)
+}
+
+/// Keep the hit circle on the sphere (and hidden with the orb). Cheap: only moves when something changed.
+unsafe fn sync_hit() {
+    let (o, hh) = (hwnd(), hit());
+    if hh.0.is_null() {
+        return;
+    }
+    if !IsWindowVisible(o).as_bool() {
+        if IsWindowVisible(hh).as_bool() {
+            let _ = ShowWindow(hh, SW_HIDE);
+        }
+        return;
+    }
+    let mut r = RECT::default();
+    let _ = GetWindowRect(o, &mut r);
+    let k = (r.right - r.left) as f32 / 288.0;
+    let d = ((R + 2.0) * 2.0 * k).round() as i32;
+    let (x, y) = ((r.left as f32 + CX * k) as i32 - d / 2, (r.top as f32 + CY * k) as i32 - d / 2);
+    let size_changed = HIT_GEOM[0].swap(d, Ordering::Relaxed) != d;
+    let moved = (HIT_GEOM[1].swap(x, Ordering::Relaxed) != x) | (HIT_GEOM[2].swap(y, Ordering::Relaxed) != y);
+    if size_changed {
+        let rgn = CreateEllipticRgn(0, 0, d + 1, d + 1);
+        let _ = SetWindowPos(hh, HWND_TOPMOST, x, y, d, d, SWP_NOACTIVATE);
+        SetWindowRgn(hh, rgn, true); // the system owns the region now
+    } else if moved {
+        let _ = SetWindowPos(hh, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if !IsWindowVisible(hh).as_bool() {
+        let _ = ShowWindow(hh, SW_SHOWNOACTIVATE);
+    }
+}
+
+unsafe fn create_hit(hinst: HINSTANCE) {
+    let class = w!("AdsumOrbHit");
+    let wc = WNDCLASSW { lpfnWndProc: Some(hit_proc), hInstance: hinst, lpszClassName: class, hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(), ..Default::default() };
+    RegisterClassW(&wc);
+    if let Ok(hh) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, class, w!("Adsum orb"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None) {
+        let _ = SetLayeredWindowAttributes(hh, COLORREF(0), 1, LWA_ALPHA);
+        HIT_RAW.store(hh.0 as isize, Ordering::Relaxed);
+        sync_hit();
+    }
+}
+
+unsafe extern "system" fn hit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let o = hwnd();
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
             let (cx, cy) = cursor();
             let mut r = RECT::default();
-            let _ = GetWindowRect(h, &mut r);
+            let _ = GetWindowRect(o, &mut r);
             CUR[0].store(cx, Ordering::Relaxed);
             CUR[1].store(cy, Ordering::Relaxed);
             ORG[0].store(r.left, Ordering::Relaxed);
@@ -764,7 +1010,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             DOWN.store(true, Ordering::Relaxed);
             DRAGGED.store(false, Ordering::Relaxed);
             PRESSED.store(true, Ordering::Relaxed);
-            on_refresh(h);
+            on_refresh(o);
             SetCapture(h);
             return LRESULT(0);
         }
@@ -772,7 +1018,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if !HOVER.swap(true, Ordering::Relaxed) {
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
-                on_refresh(h);
+                on_refresh(o);
                 hover_changed(true);
             }
             if DOWN.load(Ordering::Relaxed) {
@@ -781,17 +1027,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if !DRAGGED.load(Ordering::Relaxed) && (dx * dx + dy * dy) > 16 {
                     DRAGGED.store(true, Ordering::Relaxed);
                     PRESSED.store(false, Ordering::Relaxed);
-                    on_refresh(h);
+                    on_refresh(o);
                 }
                 if DRAGGED.load(Ordering::Relaxed) {
-                    let _ = SetWindowPos(h, HWND::default(), ORG[0].load(Ordering::Relaxed) + dx, ORG[1].load(Ordering::Relaxed) + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(o, HWND::default(), ORG[0].load(Ordering::Relaxed) + dx, ORG[1].load(Ordering::Relaxed) + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    sync_hit();
                 }
             }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
             if HOVER.swap(false, Ordering::Relaxed) {
-                on_refresh(h);
+                on_refresh(o);
                 hover_changed(false);
             }
             return LRESULT(0);
@@ -803,13 +1050,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if was && !DRAGGED.load(Ordering::Relaxed) {
                 CLICK_AT.store(now_ms().max(1), Ordering::Relaxed);
             }
-            on_refresh(h);
+            on_refresh(o);
             if was && !DRAGGED.load(Ordering::Relaxed) {
                 if let Some(app) = APP.get() {
                     crate::toggle_panel(app);
                 }
             } else if was {
-                drag_done(h);
+                drag_done(o);
             }
             return LRESULT(0);
         }
@@ -838,10 +1085,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
             }
-            return LRESULT(0);
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
             return LRESULT(0);
         }
         _ => {}
@@ -878,6 +1121,9 @@ unsafe fn drag_done(h: HWND) {
     if (x, y) != (r.left, r.top) {
         let _ = SetWindowPos(h, HWND::default(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    DOCKED.store(false, Ordering::Relaxed);
+    set_home(h);
+    sync_hit();
     if let Some(app) = APP.get() {
         let st = app.state::<std::sync::Arc<crate::AppState>>().inner().clone();
         {

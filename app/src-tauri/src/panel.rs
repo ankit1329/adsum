@@ -22,10 +22,10 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, GetAsyncKeyState, KEYEVENTF_KEYUP};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
 };
 
 enum PS {
@@ -56,6 +56,8 @@ static LAYOUT: Mutex<(bool, bool)> = Mutex::new((true, true));
 /// Our own moves must not count as user drags.
 static PROG_AT: AtomicU64 = AtomicU64::new(0);
 static MOVE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Generation of the hint-bubble hover poll (bumped to stop it).
+static HIT_POLL: AtomicU64 = AtomicU64::new(0);
 static EPOCH: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Transparent margin around the card (CSS px), room for its soft shadow. Must match panel.html (--m).
@@ -63,6 +65,48 @@ const MARGIN: f64 = 14.0;
 const GAP: f64 = 8.0;
 const SNAP: f64 = 24.0;
 const SNAP_INSET: f64 = 10.0;
+
+/// Surface material: 0 = tint (CSS translucency), 1 = frost (DWM acrylic behind the open surface), 2 = solid.
+static GLASS: AtomicU64 = AtomicU64::new(0);
+static FROST_ON: AtomicBool = AtomicBool::new(false);
+fn glass_id(v: &str) -> u64 {
+    match v {
+        "frost" => 1,
+        "solid" => 2,
+        _ => 0,
+    }
+}
+fn frost() -> bool {
+    GLASS.load(Ordering::SeqCst) == 1
+}
+/// Open + frost: the window IS the card (DWM draws the blur, rounded corners and shadow), so no margin.
+fn margin(open: bool) -> f64 {
+    if open && frost() { 0.0 } else { MARGIN }
+}
+/// Settings changed the material (settings lock is held by the caller: no locks here).
+pub fn glass_changed(app: &AppHandle, v: &str) {
+    GLASS.store(glass_id(v), Ordering::SeqCst);
+    let _ = app.emit_to("panel", "glass", v);
+}
+
+/// DWM acrylic + rounded corners + shadow while open in frost mode; plain transparent window otherwise.
+fn set_frost(p: &WebviewWindow, on: bool) {
+    if FROST_ON.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    use tauri::window::{Effect, EffectsBuilder};
+    if on {
+        let _ = p.set_effects(EffectsBuilder::new().effect(Effect::Acrylic).build());
+    } else {
+        let _ = p.set_effects(None);
+    }
+    let _ = p.set_shadow(on);
+    unsafe {
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND};
+        let pref = if on { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+        let _ = DwmSetWindowAttribute(HWND(hwnd_of(p) as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of_val(&pref) as u32);
+    }
+}
 
 fn ms() -> u64 {
     EPOCH.lock().get_or_insert_with(Instant::now).elapsed().as_millis() as u64
@@ -133,6 +177,13 @@ fn open_now(app: &AppHandle, t0: Instant) {
     sync(app, true);
 }
 
+/// Open without taking the keyboard (dev demo / programmatic use).
+pub fn open_quiet(app: &AppHandle) {
+    OPEN.store(true, Ordering::SeqCst);
+    crate::orb::set_summoned(true);
+    sync(app, false);
+}
+
 /// Collapse to the orb (the page may stay as a peek). Gives the keyboard back to the previous window when we had it.
 fn close_open(app: &AppHandle) {
     if !OPEN.swap(false, Ordering::SeqCst) {
@@ -182,6 +233,12 @@ fn sync(app: &AppHandle, focus: bool) {
 }
 
 fn create(app: &AppHandle) {
+    {
+        let st = app.state::<Arc<crate::AppState>>().inner().clone();
+        let g = st.settings.lock().glass.clone();
+        GLASS.store(glass_id(&g), Ordering::SeqCst);
+        FROST_ON.store(false, Ordering::SeqCst);
+    }
     let (w, h) = SIZES.lock()[0];
     let built = WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("panel.html".into()))
         .title("Adsum")
@@ -228,15 +285,22 @@ fn apply(app: &AppHandle, focus: bool) {
     let h = hwnd_of(&p);
     let (x, y, w, hh, up, left) = place(app, open);
     PROG_AT.store(ms(), Ordering::SeqCst);
+    let hw = HWND(h as *mut _);
+    let was_visible = unsafe { IsWindowVisible(hw).as_bool() && !IsIconic(hw).as_bool() };
     unsafe {
-        let _ = SetWindowPos(HWND(h as *mut _), HWND_TOPMOST, x, y, w, hh, SWP_NOACTIVATE);
-    }
-    let _ = p.set_ignore_cursor_events(!open && !PEEK_HIT.load(Ordering::SeqCst));
-    let was_visible = unsafe { IsWindowVisible(HWND(h as *mut _)).as_bool() };
-    if !was_visible {
-        unsafe {
-            let _ = ShowWindow(HWND(h as *mut _), SW_SHOWNOACTIVATE);
+        if IsIconic(hw).as_bool() {
+            // something minimised us (Win+D, a "show desktop" tool): restore without taking focus
+            let _ = ShowWindow(hw, SW_SHOWNOACTIVATE);
         }
+        // size, position, topmost and show in one call: no flash of the old size
+        let _ = SetWindowPos(hw, HWND_TOPMOST, x, y, w, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    set_frost(&p, open && frost());
+    // Open: takes clicks. Peek: click-through; a hint's buttons take clicks only while the pointer is over the bubble.
+    let _ = p.set_ignore_cursor_events(!open);
+    let gen = HIT_POLL.fetch_add(1, Ordering::SeqCst) + 1;
+    if !open && PEEK_HIT.load(Ordering::SeqCst) {
+        start_hit_poll(app, gen);
     }
     if open && focus {
         force_fg(h);
@@ -251,11 +315,45 @@ fn apply(app: &AppHandle, focus: bool) {
     }
 }
 
+/// While a hint bubble (peek with buttons) is showing: a ~12 Hz cursor poll makes the window take clicks only while
+/// the pointer is over the bubble itself (not its transparent margin). Ends with the peek (generation check).
+fn start_hit_poll(app: &AppHandle, gen: u64) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut hit = false;
+        while HIT_POLL.load(Ordering::SeqCst) == gen {
+            let Some(p) = app.get_webview_window("panel") else { break };
+            let h = HWND(hwnd_of(&p) as *mut _);
+            let mut r = RECT::default();
+            let mut c = POINT::default();
+            let inside = unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut c);
+                let mg = (MARGIN * mon_at(c.x, c.y).scale) as i32;
+                c.x >= r.left + mg && c.x < r.right - mg && c.y >= r.top + mg && c.y < r.bottom - mg
+            };
+            if inside != hit {
+                hit = inside;
+                let _ = p.set_ignore_cursor_events(!hit);
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    });
+}
+
 /// Lock is held; hides and arms the idle destroy.
 fn do_hide(app: &AppHandle, s: &mut PS) {
     if let Some(p) = app.get_webview_window("panel") {
+        // Truly hidden (never a visible-but-transparent window that takes clicks). We show the window with
+        // raw Win32 calls (to avoid stealing focus), so tao's own visibility flag can be stale and its hide()
+        // a no-op: hide with Win32 too, and make it click-through as a belt-and-braces measure.
+        let _ = p.set_ignore_cursor_events(true);
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd_of(&p) as *mut _), SW_HIDE);
+        }
         let _ = p.hide();
     }
+    HIT_POLL.fetch_add(1, Ordering::SeqCst);
     let _ = app.emit_to("panel", "surface", json!({"open": false, "hidden": true}));
     // The camera (held by the webview) deliberately stays on while hidden: the orb shows it, and the camera
     // hotkey must work with the surface closed. Destroying the webview (below) releases it.
@@ -337,6 +435,15 @@ pub fn on_destroyed(app: &AppHandle) {
     });
 }
 
+/// Pointer on the orb: the quick-actions menu lives in the page, so make sure it exists (first hover after a
+/// cold start creates it; later hovers are instant while it is warm). The page listens to "orb-hover" itself.
+pub fn orb_hover(app: &AppHandle, on: bool) {
+    if on {
+        let app = app.clone();
+        std::thread::spawn(move || warm(&app));
+    }
+}
+
 /// Something wants the page alive while closed: a hint (bubble), or audio (captions).
 pub fn hint_changed(app: &AppHandle, on: bool) {
     if on {
@@ -386,7 +493,7 @@ fn place(app: &AppHandle, open: bool) -> (i32, i32, i32, i32, bool, bool) {
     let m = mon_at(ocx, ocy);
     let s = m.scale;
     let (w, h) = ((cw * s).round() as i32, (ch * s).round() as i32);
-    let mg = (MARGIN * s).round() as i32;
+    let mg = (margin(open) * s).round() as i32;
     let wa = m.wa;
     let (wcx, wcy) = ((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
     let clamp = |x: i32, y: i32| (x.min(wa.right - w + mg).max(wa.left - mg), y.min(wa.bottom - h + mg).max(wa.top - mg));
@@ -417,15 +524,27 @@ fn place(app: &AppHandle, open: bool) -> (i32, i32, i32, i32, bool, bool) {
     (x, y, w, h, up, left)
 }
 
-/// WindowEvent::Moved for the surface: a user drag ends ~220 ms after the last move event.
+fn lbutton_down() -> bool {
+    unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 }
+}
+
+/// WindowEvent::Moved for the surface. Only a user drag counts (left button down while it moves: our own moves,
+/// minimise and display changes are ignored); the drag ends when the button is released.
 pub fn on_moved(app: &AppHandle) {
-    if !OPEN.load(Ordering::SeqCst) || ms().saturating_sub(PROG_AT.load(Ordering::SeqCst)) < 400 {
+    if !OPEN.load(Ordering::SeqCst) || ms().saturating_sub(PROG_AT.load(Ordering::SeqCst)) < 400 || !lbutton_down() {
         return;
     }
     let gen = MOVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let app = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(220));
+        std::thread::sleep(Duration::from_millis(120));
+        while lbutton_down() {
+            std::thread::sleep(Duration::from_millis(40));
+            if MOVE_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
         if MOVE_GEN.load(Ordering::SeqCst) == gen {
             drag_end(&app);
         }
@@ -434,11 +553,14 @@ pub fn on_moved(app: &AppHandle) {
 
 fn drag_end(app: &AppHandle) {
     let Some(p) = app.get_webview_window("panel") else { return };
+    if unsafe { IsIconic(HWND(hwnd_of(&p) as *mut _)).as_bool() } {
+        return;
+    }
     let (Ok(pos), Ok(sz)) = (p.outer_position(), p.outer_size()) else { return };
     let (w, h) = (sz.width as i32, sz.height as i32);
     let m = mon_at(pos.x + w / 2, pos.y + h / 2);
     let s = m.scale;
-    let (mg, snap, inset) = ((MARGIN * s).round() as i32, (SNAP * s).round() as i32, (SNAP_INSET * s).round() as i32);
+    let (mg, snap, inset) = ((margin(true) * s).round() as i32, (SNAP * s).round() as i32, (SNAP_INSET * s).round() as i32);
     let wa = m.wa;
     let (mut x, mut y) = (pos.x, pos.y);
     let (cl, ct, cr, cb) = (x + mg, y + mg, x + w - mg, y + h - mg);
@@ -527,6 +649,24 @@ pub fn surface_peek(app: AppHandle, on: bool, interactive: bool) {
             return;
         }
         sync(&app, false);
+    }
+}
+
+/// "Ask" in the orb's quick actions: open the bar with the keyboard (same as an orb click).
+#[tauri::command(async)]
+pub fn surface_open(app: AppHandle) {
+    show(&app);
+    FOCUS_ASK.store(true, Ordering::SeqCst);
+    let _ = app.emit_to("panel", "focus-ask", ());
+}
+
+/// "Resume" in the quick actions: bring back the senses that were on before the last pause / stop all
+/// (Mic + System audio + Screen when there is no previous set). Same as the "all senses" hotkey.
+#[tauri::command(async)]
+pub fn resume_senses(app: AppHandle, st: State<'_, Arc<crate::AppState>>) {
+    let f = *st.flags.lock();
+    if !(f.mic || f.sys || f.screen || f.camera || f.files) {
+        toggle_all(&app, st.inner(), "all");
     }
 }
 
@@ -674,13 +814,95 @@ pub fn take_focus_ask() -> bool {
     FOCUS_ASK.swap(false, Ordering::SeqCst)
 }
 
+// ---------------------------------------------------------------- insert an answer into the previous app
+
+fn clip_get() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    unsafe {
+        OpenClipboard(HWND::default()).ok()?;
+        let out = (|| {
+            let h = GetClipboardData(13).ok()?; // CF_UNICODETEXT
+            let g = windows::Win32::Foundation::HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while *p.add(n) != 0 && n < 50_000_000 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(g);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn clip_set(text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        OpenClipboard(HWND::default()).map_err(|e| format!("clipboard busy: {e}"))?;
+        let r = (|| -> Result<(), String> {
+            EmptyClipboard().map_err(|e| e.to_string())?;
+            let g = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2).map_err(|e| e.to_string())?;
+            let p = GlobalLock(g) as *mut u16;
+            if p.is_null() {
+                return Err("clipboard memory".into());
+            }
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            let _ = GlobalUnlock(g);
+            SetClipboardData(13, HANDLE(g.0)).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        r
+    }
+}
+
+/// Ctrl+Enter on an answer: paste it into the window you were in before summoning Adsum (clipboard + Ctrl+V), then
+/// put your clipboard back. The surface stays open behind the focus change.
+#[tauri::command(async)]
+pub fn insert_into_app(text: String) -> Result<(), String> {
+    let prev = PREV_FG.load(Ordering::SeqCst);
+    if prev == 0 || !unsafe { IsWindow(HWND(prev as *mut _)).as_bool() } {
+        return Err("No previous window to insert into. Click into the app first, then summon Adsum.".into());
+    }
+    let old = clip_get();
+    clip_set(&text)?;
+    force_fg(prev);
+    std::thread::sleep(Duration::from_millis(120));
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS;
+        // make sure Alt/Shift from the summon chord are up, then Ctrl+V
+        for vk in [0x12u8, 0x10] {
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+        }
+        keybd_event(0x11, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(0x56, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(0x56, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(0x11, 0, KEYEVENTF_KEYUP, 0);
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    if let Some(o) = old {
+        let _ = clip_set(&o);
+    }
+    crate::diag::event("insert_into_app", json!({"chars": text.chars().count()}));
+    Ok(())
+}
+
 // ---------------------------------------------------------------- hotkeys
 //
 // ONE table drives everything: registration, the Settings UI (`hotkey_table`) and the handler.
 // Overrides live in `Settings.hotkeys` (action id -> "Ctrl+Alt+X"); a missing entry means the default.
 
 /// (action id, default combo, label shown in Settings)
-pub const TABLE: [(&str, &str, &str); 7] = [
+pub const TABLE: [(&str, &str, &str); 8] = [
     ("main", "Ctrl+Alt+A", "Summon / focus Adsum (again: back to your previous window)"),
     ("pause", "Ctrl+Alt+P", "Pause / resume all senses"),
     ("mic", "Ctrl+Alt+1", "Toggle microphone"),
@@ -688,8 +910,9 @@ pub const TABLE: [(&str, &str, &str); 7] = [
     ("screen", "Ctrl+Alt+3", "Toggle screen"),
     ("camera", "Ctrl+Alt+4", "Toggle camera"),
     ("all", "Ctrl+Alt+0", "Toggle all senses together"),
+    ("talk", "Ctrl+Alt+Q", "Hold to ask by voice (release to send)"),
 ];
-static REG: Mutex<[Option<Shortcut>; 7]> = Mutex::new([None, None, None, None, None, None, None]);
+static REG: Mutex<[Option<Shortcut>; 8]> = Mutex::new([None, None, None, None, None, None, None, None]);
 /// Senses that were on when everything was last switched off (pause / "all" toggle); [mic, sys, screen, camera, files].
 static LAST_SET: Mutex<Option<[bool; 5]>> = Mutex::new(None);
 
@@ -705,9 +928,16 @@ pub fn remember_set(st: &crate::AppState) {
     }
 }
 
-pub fn on_shortcut(app: &AppHandle, sc: &Shortcut) {
+pub fn on_shortcut(app: &AppHandle, sc: &Shortcut, pressed: bool) {
     let Some(i) = REG.lock().iter().position(|s| s.as_ref() == Some(sc)) else { return };
     let id = TABLE[i].0;
+    if id == "talk" {
+        if pressed { crate::ptt::press(app) } else { crate::ptt::release() }
+        return;
+    }
+    if !pressed {
+        return;
+    }
     let app = app.clone();
     // never work on the shortcut-handler thread: senses can take a moment to start
     std::thread::spawn(move || {

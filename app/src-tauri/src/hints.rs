@@ -345,8 +345,16 @@ pub fn apply(app: &AppHandle, st: &Arc<AppState>) {
                 let Some(e) = g.as_mut() else { break };
                 e.step(Instant::now(), &det, On { mic: f.mic, sys: f.sys }, &cfg)
             };
+            let meeting_now = det.iter().any(|d| d.src == Source::Meeting);
             for a in acts {
                 match a {
+                    // autopilot blocks a restart right after it (or the user's "stop all") stopped the sense
+                    Action::AutoOn(s) if !crate::autopilot::allow_auto_on(s, meeting_now) => {
+                        if let Some(e) = ENG.lock().as_mut() {
+                            e.failed(s);
+                        }
+                        crate::diag::event("hint", json!({"source": "auto", "app": "", "action": format!("auto_on_{s}_blocked")}));
+                    }
                     Action::Show(h) => publish(&app, Some(&h)),
                     Action::ClearHint => publish(&app, None),
                     Action::Log { source, app: p, action } => log(source, &p, action),
@@ -365,9 +373,22 @@ pub fn apply(app: &AppHandle, st: &Arc<AppState>) {
                     }
                 }
             }
+            crate::autopilot::tick(&app, &st, &det);
             std::thread::sleep(POLL);
         }
     });
+}
+
+/// Senses auto mode started and still owns (autopilot only ever stops these).
+pub fn owned_now() -> Vec<&'static str> {
+    ENG.lock().as_ref().map(|e| e.owned()).unwrap_or_default()
+}
+
+/// Hand a sense over to the user (pinned, or autopilot already stopped it): auto mode forgets it.
+pub fn release(sense: &str) {
+    if let Some(e) = ENG.lock().as_mut() {
+        e.failed(sense);
+    }
 }
 
 #[tauri::command(async)]
@@ -386,6 +407,7 @@ pub fn hint_accept(app: AppHandle, st: tauri::State<'_, Arc<AppState>>) -> Resul
     log(h.source, "", "accepted");
     let mut err = None;
     for s in &h.senses {
+        crate::autopilot::user_set(s, true); // accepted by hand: the user's own sense
         if let Err(e) = crate::apply_sense(&app, &st, s, true) {
             err = Some(e);
         }

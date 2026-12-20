@@ -102,10 +102,45 @@ pub struct Settings {
     pub surface_pos: std::collections::BTreeMap<String, (i32, i32, bool)>,
     /// orb position (physical px, top-left), remembered between runs
     pub orb_pos: Option<(i32, i32)>,
+    /// orb when idle: "stay" | "dock" (tuck into the nearest screen edge after a few idle seconds) | "hidden"
+    pub orb_idle: String,
+    /// surface material: "frost" (Windows acrylic blur behind) | "tint" (translucent tint, no blur) | "solid"
+    pub glass: String,
+    /// one-key prompts in the surface (Alt+1..Alt+5), editable in Settings
+    pub quick_actions: Vec<String>,
+    /// fonts by role (a family name installed on this PC; the UI keeps a fallback chain) and a reading-text scale
+    pub font_ui: String,
+    pub font_answer: String,
+    pub font_code: String,
+    pub font_caption: String,
+    /// percent, 90..130
+    pub text_scale: u32,
+    /// UI accent for chrome (focus, selection, send button); "" = brand teal. Brand art never changes.
+    pub accent: String,
+    /// autopilot: decides when senses that auto mode started should stop (never touches senses the user turned on)
+    pub autopilot: bool,
+    /// "gentle" | "balanced" | "strict"
+    pub autopilot_level: String,
+    /// allow the tiny Haiku relevance check in grey cases that cost money
+    pub autopilot_smart: bool,
 }
+
+pub fn default_quick_actions() -> Vec<String> {
+    [
+        "What's on my screen? Explain it briefly.",
+        "What did they just say? Summarise the last 2 minutes of the conversation.",
+        "Draft a short reply to the message on my screen.",
+        "Summarise the meeting so far: key points and decisions.",
+        "List the action items so far, with owners and due dates if mentioned.",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint".into(), hint_audio: "hint".into(), memory: true, memory_days: 90, hotkeys: Default::default(), panel_set: false, panel_w: 0, panel_h: 0, panel_dx: 0, panel_dy: 0, orb_opacity: 90, captions: true, surface_free: false, surface_pos: Default::default(), orb_pos: None }
+        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint".into(), hint_audio: "hint".into(), memory: true, memory_days: 90, hotkeys: Default::default(), panel_set: false, panel_w: 0, panel_h: 0, panel_dx: 0, panel_dy: 0, orb_opacity: 90, captions: true, surface_free: false, surface_pos: Default::default(), orb_pos: None, orb_idle: "dock".into(), glass: "tint".into(), quick_actions: default_quick_actions(), font_ui: "Segoe UI Variable Text".into(), font_answer: "Segoe UI Variable Text".into(), font_code: "Cascadia Code".into(), font_caption: "Segoe UI Variable Small".into(), text_scale: 100, accent: String::new(), autopilot: true, autopilot_level: "balanced".into(), autopilot_smart: true }
     }
 }
 impl Settings {

@@ -82,8 +82,22 @@ pub fn clear(st: &Arc<AppState>) {
 }
 
 /// Text-only Q&A of the current thread (ts ms, role, text); never images; skips empty (pending) turns.
+/// The "Follow-ups: …" footer is UI-only and is stripped here.
 pub fn qa(st: &Arc<AppState>) -> Vec<(u64, String, String)> {
-    st.thread.lock().entries.iter().filter(|e| !e.turn.text.trim().is_empty()).map(|e| (e.turn.ts, e.turn.role.clone(), e.turn.text.clone())).collect()
+    st.thread.lock().entries.iter().filter(|e| !e.turn.text.trim().is_empty()).map(|e| (e.turn.ts, e.turn.role.clone(), strip_followups(&e.turn.text))).collect()
+}
+
+/// Remove a trailing "Follow-ups: q1 | q2 | q3" line (also "**Follow-ups:**", "Suggested follow-ups:"),
+/// which the UI turns into chips, so it is never fed back as context or stored in memory.
+pub fn strip_followups(text: &str) -> String {
+    let t = text.trim_end();
+    let pos = t.rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let last = t[pos..].trim().trim_start_matches('*').trim().to_lowercase();
+    let last = last.strip_prefix("suggested ").unwrap_or(&last);
+    let is_footer = ["follow-ups", "follow-up", "followups", "follow ups"].iter().any(|p| {
+        last.strip_prefix(p).map(|r| r.trim_start_matches('*').trim_start().starts_with(':')).unwrap_or(false)
+    });
+    if is_footer { t[..pos].trim_end().to_string() } else { text.to_string() }
 }
 
 /// Render Q&A for the session summary: newest kept within ~12k chars, each turn within 1.5k chars.
@@ -162,7 +176,7 @@ pub fn history(t: &ThreadState) -> Hist {
         let (u, a) = (&t.entries[i], &t.entries[i + 1]);
         if u.turn.role == "user" && a.turn.role == "assistant" {
             if !u.folded {
-                turns.push((u.hist.clone(), a.turn.text.clone()));
+                turns.push((u.hist.clone(), strip_followups(&a.turn.text)));
             }
             i += 2;
         } else {
@@ -286,6 +300,14 @@ pub fn new_chat(app: AppHandle, st: tauri::State<'_, Arc<AppState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strips_followup_footer() {
+        assert_eq!(strip_followups("Answer.\n\nFollow-ups: A? | B?"), "Answer.");
+        assert_eq!(strip_followups("Answer.\n**Follow-ups:** A? | B?\n"), "Answer.");
+        assert_eq!(strip_followups("Answer.\nSuggested follow-ups: A?"), "Answer.");
+        assert_eq!(strip_followups("No footer here.\nFollow the steps: x"), "No footer here.\nFollow the steps: x");
+        assert_eq!(strip_followups("Plain"), "Plain");
+    }
     fn e(role: &str, text: &str, hist: &str) -> Entry {
         Entry { turn: Turn { role: role.into(), text: text.into(), ts: 1, notes: None }, hist: hist.into(), folded: false }
     }

@@ -126,7 +126,7 @@ pub fn plan_condense(summary_chars: usize, lines_chars: &[usize]) -> Option<usiz
     (keep_from > 0).then_some(keep_from)
 }
 
-fn haiku_req(system: &str, user: String, max_tokens: u32) -> Value {
+pub(crate) fn haiku_req(system: &str, user: String, max_tokens: u32) -> Value {
     json!({"model": HAIKU, "max_tokens": max_tokens, "output_config": {"effort": "low"}, "system": system, "messages": [{"role":"user","content": user}]})
 }
 
@@ -150,7 +150,7 @@ fn call_haiku(summary: &str, lines: &str) -> Result<(String, f64), String> {
     call_haiku_body(&haiku_body(summary, lines))
 }
 
-fn call_haiku_body(body: &Value) -> Result<(String, f64), String> {
+pub(crate) fn call_haiku_body(body: &Value) -> Result<(String, f64), String> {
     let key = crate::ask::get_key().ok_or("no key")?;
     let resp = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -209,15 +209,22 @@ fn pass(st: &Arc<AppState>, backoff_until: &mut std::time::Instant) {
         return;
     }
     let budget = st.settings.lock().budget_usd;
-    let (summary, rl, last_seq) = {
+    let (summary, rl, last_seq, low) = {
         let t = st.transcript.lock();
-        (st.summary.lock().clone(), t.iter().map(rline).collect::<Vec<_>>(), t.iter().map(|l| l.seq).collect::<Vec<_>>())
+        (st.summary.lock().clone(), t.iter().map(rline).collect::<Vec<_>>(), t.iter().map(|l| l.seq).collect::<Vec<_>>(), t.iter().map(|l| l.low).collect::<Vec<_>>())
     };
     let chars: Vec<usize> = rl.iter().map(|l| render_line(l).len() + 1).collect();
     let Some(n) = plan_condense(summary.len(), &chars) else { return };
     let can = std::time::Instant::now() >= *backoff_until && crate::usage::check_budget(budget).is_ok();
     if can {
-        let lines_txt = render_lines(&rl[..n]);
+        // autopilot's low-value lines (entertainment etc.) are dropped here, never sent to the paid summariser
+        let keep: Vec<RLine> = rl[..n].iter().zip(&low[..n]).filter(|(_, l)| !**l).map(|(r, _)| r.clone()).collect();
+        if keep.is_empty() {
+            let upto = last_seq[n - 1];
+            st.transcript.lock().retain(|l| l.seq > upto);
+            return;
+        }
+        let lines_txt = render_lines(&keep);
         let t0 = std::time::Instant::now();
         let res = call_haiku(&summary, &lines_txt);
         let ms = t0.elapsed().as_millis();

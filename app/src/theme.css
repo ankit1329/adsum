@@ -1,30 +1,77 @@
-/* Adsum design tokens (shared by the surface and Settings). Brand: Ink #0A1E2C, Navy #16344A, Bone #F4F8FA,
-   Teal #14C8BD, Deep Teal #0C9189, Coral #FF8559 (camera only), Slate #3F5B72. */
+/* Adsum design tokens: the ONLY place colour values live. Components use these variables (and color-mix /
+   relative colour derived from them); no hex or rgba elsewhere.
+   - Brand palette: fixed, never themed (the orb, the mark and brand art always use it).
+   - Semantic: fixed (coral = camera / privacy, red = errors and developer logging, amber = hints).
+   - Accent: chrome only (focus, selection, links, highlights, send button). Defaults to brand teal; the
+     "UI accent" setting overrides --accent and --on-accent at runtime. */
 :root {
   color-scheme: dark;
+  /* brand (fixed) */
   --ink: #0a1e2c;
-  --ink-2: #0d2536;
   --navy: #16344a;
   --slate: #3f5b72;
   --bone: #f4f8fa;
-  --teal: #14c8bd;
-  --teal-2: #5be8dc;
+  --brand-teal: #14c8bd;
+  --brand-aqua: #5be8dc;
   --deep-teal: #0c9189;
   --coral: #ff8559;
+  /* semantic (fixed) */
   --amber: #f0b86e;
   --red: #ff6b6b;
-  --text: #e8f0f4;
-  --text-2: #a9bccb;
-  --text-3: #7590a5;
-  --line: rgba(244, 248, 250, 0.08);
-  --line-2: rgba(244, 248, 250, 0.14);
-  --fill: rgba(244, 248, 250, 0.05);
-  --fill-2: rgba(244, 248, 250, 0.09);
-  --teal-fill: rgba(20, 200, 189, 0.14);
-  --coral-fill: rgba(255, 133, 89, 0.16);
+  --ok: var(--brand-teal);
+  --white: #ffffff;
+  --black: #000000;
+  --abyss: #020c14;
+
+  /* accent (themeable chrome) */
+  --accent: var(--brand-teal);
+  --on-accent: color-mix(in oklab, var(--accent) 12%, var(--black));
+  --accent-2: oklch(from var(--accent) calc(l + 0.1) c h);
+  --accent-hi: oklch(from var(--accent) calc(l + 0.05) c h);
+  --accent-text: color-mix(in oklab, var(--accent-2) 45%, var(--bone));
+
+  /* derived surfaces (from brand navy / ink / slate) */
+  --navy-hi: color-mix(in oklab, var(--navy) 88%, var(--slate));
+  --navy-lift: color-mix(in oklab, var(--navy) 55%, var(--slate));
+  --ink-hi: color-mix(in oklab, var(--ink) 70%, var(--navy));
+  --glint: color-mix(in oklab, var(--bone) 80%, var(--accent));
+  --code-text: color-mix(in oklab, var(--bone) 88%, var(--slate));
+  --err-text: color-mix(in oklab, var(--red) 55%, var(--bone));
+  --red-deep: color-mix(in oklab, var(--red) 75%, var(--black));
+  --amber-text: color-mix(in oklab, var(--amber) 55%, var(--bone));
+  --amber-deep: color-mix(in oklab, var(--amber) 78%, var(--black));
+  --on-amber: color-mix(in oklab, var(--amber) 14%, var(--black));
+  --coral-text: color-mix(in oklab, var(--coral) 70%, var(--bone));
+  /* speaker colours for captions: rotations of one calm tone */
+  --spk-me: oklch(from var(--bone) 0.8 0.1 245);
+  --spk-0: var(--amber);
+  --spk-1: oklch(from var(--bone) 0.78 0.12 295);
+  --spk-2: oklch(from var(--bone) 0.83 0.12 155);
+  --spk-3: oklch(from var(--bone) 0.8 0.11 0);
+  --spk-4: oklch(from var(--bone) 0.88 0.12 85);
+
+  /* legacy names used across components */
+  --ink-2: var(--ink-hi);
+  --teal: var(--accent);
+  --teal-2: var(--accent-2);
+  --text: color-mix(in oklab, var(--bone) 94%, var(--slate));
+  --text-2: color-mix(in oklab, var(--bone) 68%, var(--slate));
+  --text-3: color-mix(in oklab, var(--bone) 38%, var(--slate));
+  --line: color-mix(in srgb, var(--bone) 8%, transparent);
+  --line-2: color-mix(in srgb, var(--bone) 14%, transparent);
+  --fill: color-mix(in srgb, var(--bone) 5%, transparent);
+  --fill-2: color-mix(in srgb, var(--bone) 9%, transparent);
+  --teal-fill: color-mix(in srgb, var(--accent) 14%, transparent);
+  --coral-fill: color-mix(in srgb, var(--coral) 16%, transparent);
+
+  /* type */
   --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-d: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-a: var(--font);
+  --font-c: "Segoe UI Variable Small", var(--font);
   --mono: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+  --ts: 1;
+
   --spring: cubic-bezier(0.32, 1.32, 0.48, 1);
   --out: cubic-bezier(0.32, 0.72, 0, 1);
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -33,11 +80,11 @@
 html, body { margin: 0; font: 14px/1.5 var(--font); color: var(--text); -webkit-font-smoothing: antialiased; }
 button { font: inherit; color: inherit; }
 svg { display: block; }
-::selection { background: rgba(20, 200, 189, 0.35); }
-:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-thumb { background: rgba(244, 248, 250, 0.12); border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
-::-webkit-scrollbar-thumb:hover { background: rgba(244, 248, 250, 0.22); border: 3px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--bone) 12%, transparent); border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--bone) 22%, transparent); border: 3px solid transparent; background-clip: content-box; }
 ::-webkit-scrollbar-track { background: transparent; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }

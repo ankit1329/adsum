@@ -1,15 +1,18 @@
 // Settings window: one scrolling page with a section nav. Every control saves on change (set_setting & co.).
 // Created on demand by panel.rs and destroyed on close, so it costs nothing while closed.
+import "./devmock";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { I, MARK } from "./icons";
 import { esc } from "./md";
+import { applyLook } from "./look";
 
 type Usage = { today: number; month: number; budget: number; pct: number; exhausted?: boolean };
 type S = {
   tier: string; recheck: boolean; user_name: string; assistant_name: string; glossary: string; budget_usd: number; block_list: string;
   debug: boolean; debug_content: boolean; developer: boolean; hints: boolean; hint_meeting: string; hint_audio: string; memory: boolean; memory_days: number;
-  orb_opacity: number; captions: boolean; surface_free: boolean;
+  orb_opacity: number; captions: boolean; surface_free: boolean; orb_idle: string; glass: string; quick_actions: string[];
+  font_ui: string; font_answer: string; font_code: string; font_caption: string; text_scale: number; accent: string;
 };
 type State = { settings: S; key: boolean; usage: Usage; stt: string; installed: string[]; tier: string | null; meeting: { cfg: { glow: string; log: boolean } } };
 type HkRow = { id: string; label: string; default: string; value: string; registered: boolean };
@@ -23,8 +26,10 @@ const SECTIONS: [string, string, string, string][] = [
   ["speech", "Speech", I.wave, "Local speech-to-text: nothing you say leaves this PC for transcription."],
   ["shortcuts", "Shortcuts", I.bolt, "Global shortcuts work from any app. Click a shortcut, then press the new keys."],
   ["orb", "Orb & surface", I.screen, "How the floating orb and the ask surface look and behave."],
+  ["look", "Fonts & colour", I.compose, "Fonts by role, text size and the UI accent. Brand colours (the orb and logo) never change."],
   ["budget", "Budget & usage", I.chat, "Asks stop once this month's spend reaches the budget."],
   ["privacy", "Privacy", I.key, "Apps and windows Adsum never reads, whatever senses are on."],
+  ["auto", "Auto mode", I.bolt, "Auto turns senses on when they are useful and stops them when they stop being worth it. It never touches the camera, and never stops a sense you pinned."],
   ["hints", "Source hints", I.info, "Notice meetings and playing audio, and offer the matching senses."],
   ["memory", "Memory", I.memory, "Summaries of past sessions and your chats, kept on this PC only."],
   ["debug", "Diagnostics", I.gear, "Logs for troubleshooting. All off by default; everything stays on this PC."],
@@ -103,6 +108,8 @@ $("main").innerHTML = [
     `<div id="offer"></div><div class="grp">
       ${row("Your name", "Speech recognition often mishears names; this one it gets right.", `<input id="uname" class="w200" placeholder="Your name" />`)}
       ${row("Assistant name", "What it calls itself. After a rename you can switch to a matching summon shortcut.", `<input id="aname" class="w200" placeholder="Adsum" />`)}
+      ${row("Quick actions", "One per line. Alt+1 to Alt+6 run them from the surface; they also show as chips in a new chat.", "", "col")}
+      <div class="row" style="border-top:0;padding-top:0"><textarea id="qa" rows="5" spellcheck="true"></textarea></div>
       ${msgRow}
     </div>`,
   ),
@@ -123,10 +130,24 @@ $("main").innerHTML = [
     "orb",
     `<div class="grp">
       ${row("Orb opacity", "How solid the orb is at rest (100% is fully opaque). It turns fully solid on hover, drag and while answering.", `<div class="slider"><span class="orbprev" id="orbprev"></span><input type="range" id="opacity" min="50" max="100" step="1" /><span class="val" id="opv"></span></div>`)}
+      ${row("When idle", "Dock: after a few quiet seconds near a screen edge it tucks in, leaving a slim sliver; hover it or press the summon shortcut to bring it back. It never docks while a sense is on.", `<select id="orbidle" class="w200"><option value="dock">Dock to the screen edge</option><option value="stay">Stay where it is</option><option value="hidden">Hidden (shortcut and tray only)</option></select>`)}
+      ${row("Surface glass", "Tinted is the lightest. Frosted uses Windows' blur behind the surface, which can stutter while dragging on some PCs. Solid reduces transparency.", `<select id="glass" class="w200"><option value="tint">Tinted glass</option><option value="frost">Frosted (Windows blur)</option><option value="solid">Solid (reduce transparency)</option></select>`)}
       ${row("Live captions beside the orb", "While audio is on and the surface is closed, the latest lines float next to the orb, then fade.", sw("captions"))}
       ${row("Surface position", `<span id="posline"></span>`, `<button class="btn ghost" id="reattach">Re-attach to orb</button>`)}
       ${msgRow}
     </div>`,
+  ),
+  section(
+    "look",
+    `<div class="grp">
+      ${fontRow("font_ui", "Interface", "Bar, chips, menus and Settings.", "Ask Adsum anything · Screen · Transcript")}
+      ${fontRow("font_answer", "Answers", "The text you read in answers.", "You agreed to ship the redesign on Friday.")}
+      ${fontRow("font_code", "Code", "Code blocks and file excerpts.", "SELECT day, COUNT(*) FROM events;")}
+      ${fontRow("font_caption", "Captions", "The live transcript strip.", "Priya: Okay, so it ships behind a flag.")}
+      ${row("Text size", "Answers, captions and the ask box.", `<div class="slider"><input type="range" id="tscale" min="90" max="130" step="5" /><span class="val" id="tsv"></span></div>`)}
+      ${row("UI accent", "Focus rings, selected chips, links and the send button. Text on it switches between ink and white for contrast.", `<div class="btns" id="accents"></div>`)}
+      ${msgRow}
+    </div><datalist id="fontlist"></datalist>`,
   ),
   section(
     "budget",
@@ -141,6 +162,15 @@ $("main").innerHTML = [
     `<div class="grp">
       ${row("Block list", "One app or window-title pattern per line; # starts a comment. Matching windows are never read or captured.", "", "col")}
       <div class="row" style="border-top:0;padding-top:0"><textarea id="blocklist" rows="7" spellcheck="false"></textarea></div>
+      ${msgRow}
+    </div>`,
+  ),
+  section(
+    "auto",
+    `<div class="grp">
+      ${row("Auto mode", "Shown on the orb with a small teal badge; hover the orb to see why and to stop or pin a sense.", sw("ap_on"))}
+      ${row("How eager", "Gentle keeps senses on longer; strict stops them as soon as they stop paying off.", `<select id="ap_level" class="w200"><option value="gentle">Gentle</option><option value="balanced">Balanced</option><option value="strict">Strict</option></select>`)}
+      ${row("Smart content check", "Looks at what a sense is picking up (music, silence, an idle screen) to decide if it is worth keeping. Free checks only, unless it saves more than it costs.", sw("ap_smart"))}
       ${msgRow}
     </div>`,
   ),
@@ -193,6 +223,10 @@ $("main").innerHTML = [
   ),
 ].join("");
 
+function fontRow(id: string, label: string, sub: string, sample: string) {
+  return `<div class="row col"><div style="display:flex;gap:16px;align-items:center"><div class="lab"><b>${label}</b><small>${sub}</small></div><input id="${id}" class="w200" list="fontlist" spellcheck="false" /><button class="reset" data-reset="${id}" title="Reset to the default">${I.back}</button></div><div class="fprev" id="${id}-prev">${esc(sample)}</div><div class="msg" id="${id}-msg"></div></div>`;
+}
+
 // scroll spy
 const spy = new IntersectionObserver(
   (es) => {
@@ -220,6 +254,9 @@ async function load() {
   $("sttline").innerHTML = `${esc(st.stt)}${st.tier ? ` · using <b>${esc(st.tier)}</b>` : ""}${inst.length ? ` · installed: ${inst.map(esc).join(", ")}` : ""}`;
   setOpacity(s.orb_opacity ?? 90, false);
   $<HTMLInputElement>("captions").checked = s.captions !== false;
+  $<HTMLSelectElement>("orbidle").value = s.orb_idle || "dock";
+  $<HTMLSelectElement>("glass").value = s.glass || "tint";
+  $<HTMLTextAreaElement>("qa").value = (s.quick_actions || []).join("\n");
   posLine(s.surface_free);
   $<HTMLInputElement>("budget").value = String(s.budget_usd);
   showUsage(st.usage);
@@ -234,6 +271,16 @@ async function load() {
   $<HTMLInputElement>("devm").checked = s.developer;
   $<HTMLInputElement>("dbgc").disabled = !s.debug;
   keyStat(st.key);
+  const sa = s as unknown as Record<string, unknown>;
+  $<HTMLInputElement>("ap_on").checked = sa.autopilot !== false && sa.autopilot !== undefined ? !!sa.autopilot : false;
+  $<HTMLSelectElement>("ap_level").value = typeof sa.autopilot_level === "string" ? (sa.autopilot_level as string) : "balanced";
+  $<HTMLInputElement>("ap_smart").checked = sa.autopilot_smart !== false;
+  if (sa.autopilot === undefined) alertMsg("ap_on", "Auto mode arrives with the next core update; these controls are ready for it.");
+  applyLook(s);
+  for (const k of FONT_KEYS) $<HTMLInputElement>(k).value = (s as any)[k] || "";
+  fontPreviews();
+  setScale(s.text_scale || 100);
+  accentButtons(s.accent || "");
   $("nfoot").innerHTML = `Summon from anywhere with <span class="kbdk" id="summonkey">Ctrl+Alt+A</span>. Esc closes the surface; / shows commands.`;
   diagInfo();
   buildHotkeys();
@@ -287,6 +334,11 @@ function setOpacity(v: number, save: boolean) {
 }
 $("opacity").addEventListener("input", (e) => setOpacity(Number((e.target as HTMLInputElement).value), true));
 bindSwitch("captions", "captions");
+for (const [id, key] of [["orbidle", "orb_idle"], ["glass", "glass"]] as const) $(id).addEventListener("change", (e) => set(key, (e.target as HTMLSelectElement).value).then(() => flash(id)).catch((x) => alertMsg(id, err(x))));
+$("qa").addEventListener("change", (e) => {
+  const v = (e.target as HTMLTextAreaElement).value.split("\n").map((x) => x.trim()).filter(Boolean);
+  set("quick_actions", v).then(() => flash("qa")).catch((x) => alertMsg("qa", err(x)));
+});
 $("reattach").addEventListener("click", async () => {
   await invoke("surface_reattach");
   posLine(false);
@@ -314,6 +366,9 @@ $("budget").addEventListener("change", async (e) => {
 });
 bindText("blocklist", "block_list");
 bindSwitch("hints", "hints");
+bindSwitch("ap_on", "autopilot");
+bindSwitch("ap_smart", "autopilot_smart");
+$("ap_level").addEventListener("change", (e) => set("autopilot_level", (e.target as HTMLSelectElement).value).then(() => flash("ap_level")).catch((x) => alertMsg("ap_level", err(x))));
 for (const k of ["hint_meeting", "hint_audio"]) $(k).addEventListener("change", (e) => set(k, (e.target as HTMLSelectElement).value).catch((x) => alertMsg(k, err(x))));
 
 // memory
@@ -476,7 +531,7 @@ async function buildHotkeys() {
       if (r.id === "main" && $("summonkey")) $("summonkey").textContent = r.value;
       const d = document.createElement("div");
       d.className = "row";
-      d.innerHTML = `<div class="lab"><b>${esc(r.label)}</b>${r.registered ? (r.value !== r.default ? `<small>Default ${esc(r.default)}</small>` : "") : `<small style="color:#ffb4ab">Could not register: another app probably uses it. Pick another.</small>`}</div>`;
+      d.innerHTML = `<div class="lab"><b>${esc(r.label)}</b>${r.registered ? (r.value !== r.default ? `<small>Default ${esc(r.default)}</small>` : "") : `<small style="color:var(--err-text)">Could not register: another app probably uses it. Pick another.</small>`}</div>`;
       const inp = document.createElement("input");
       inp.className = "hk" + (r.registered ? "" : " bad");
       inp.readOnly = true;
@@ -533,6 +588,97 @@ async function buildHotkeys() {
     if (bad.length) hkMsg(`Could not register ${bad.join(", ")}. Another app is probably using them.`, "err");
   } catch (e) {
     hkMsg(err(e), "err");
+  }
+}
+
+// ------------------------------------------------------------------ fonts & colour
+const FONT_KEYS = ["font_ui", "font_answer", "font_code", "font_caption"] as const;
+const FONT_DEFAULT: Record<string, string> = { font_ui: "Segoe UI Variable Text", font_answer: "Segoe UI Variable Text", font_code: "Cascadia Code", font_caption: "Segoe UI Variable Small" };
+let installed: string[] = [];
+invoke<string[]>("list_fonts")
+  .then((l) => {
+    installed = Array.isArray(l) ? l : [];
+    $("fontlist").innerHTML = l.map((f) => `<option value="${esc(f)}"></option>`).join("");
+    fontPreviews();
+  })
+  .catch(() => {});
+function fontPreviews() {
+  for (const k of FONT_KEYS) {
+    const v = $<HTMLInputElement>(k).value.trim();
+    const chain = k === "font_code" ? 'Consolas, monospace' : '"Segoe UI", system-ui, sans-serif';
+    $(`${k}-prev`).style.fontFamily = v ? `"${v.replace(/"/g, "")}", ${chain}` : chain;
+    const known = !v || !installed.length || installed.some((f) => f.toLowerCase() === v.toLowerCase() || v.toLowerCase().startsWith(f.toLowerCase()));
+    const m = $(`${k}-msg`);
+    m.textContent = known ? "" : `"${v}" is not installed on this PC: the fallback font is used until it is.`;
+    m.className = known ? "msg" : "msg err";
+  }
+}
+for (const k of FONT_KEYS) {
+  const el = $<HTMLInputElement>(k);
+  el.addEventListener("input", fontPreviews);
+  el.addEventListener("change", async () => {
+    try {
+      await set(k, el.value.trim());
+      flash(k);
+      const st2 = await invoke<State>("get_state");
+      applyLook(st2.settings);
+    } catch (x) {
+      alertMsg(k, err(x));
+    }
+  });
+}
+document.addEventListener("click", async (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLElement>("[data-reset]");
+  if (!b) return;
+  const k = b.dataset.reset!;
+  $<HTMLInputElement>(k).value = FONT_DEFAULT[k];
+  fontPreviews();
+  await set(k, "").catch(() => {});
+  const st2 = await invoke<State>("get_state");
+  applyLook(st2.settings);
+});
+function setScale(v: number) {
+  const r = $<HTMLInputElement>("tscale");
+  r.value = String(v);
+  r.style.setProperty("--p", `${((v - 90) / 40) * 100}%`);
+  $("tsv").textContent = `${v}%`;
+}
+let tsT = 0;
+$("tscale").addEventListener("input", (e) => {
+  const v = Number((e.target as HTMLInputElement).value);
+  setScale(v);
+  clearTimeout(tsT);
+  tsT = window.setTimeout(() => set("text_scale", v).catch((x) => alertMsg("tscale", err(x))), 120);
+});
+const ACCENTS: [string, string][] = [["", "Brand teal"], ["#4fa8ff", "Sky"], ["#9b8cff", "Violet"], ["#ff7aa8", "Rose"], ["#8bd46a", "Lime"]];
+function accentButtons(cur: string) {
+  const box = $("accents");
+  box.replaceChildren();
+  for (const [v, name] of ACCENTS) {
+    const b = document.createElement("button");
+    b.className = "swatch" + ((cur || "") === v ? " on" : "");
+    b.title = name;
+    b.setAttribute("aria-label", name);
+    b.style.setProperty("--sw", v || "var(--brand-teal)");
+    b.addEventListener("click", () => pickAccent(v));
+    box.append(b);
+  }
+  const c = document.createElement("input");
+  c.type = "color";
+  c.className = "swatch-custom";
+  c.title = "Custom colour";
+  c.value = cur || "#14c8bd";
+  c.addEventListener("change", () => pickAccent(c.value));
+  box.append(c);
+}
+async function pickAccent(v: string) {
+  try {
+    await set("accent", v);
+    const st2 = await invoke<State>("get_state");
+    applyLook(st2.settings);
+    accentButtons(st2.settings.accent || "");
+  } catch (x) {
+    alertMsg("tscale", err(x));
   }
 }
 

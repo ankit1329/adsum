@@ -11,9 +11,12 @@
       <section id="peek" aria-live="polite">
         <div id="phint" class="bubble hint" hidden></div>
         <div id="ticker" class="bubble ticker" hidden><div class="cap-h"><i></i><span>Live captions</span></div><div class="tl" id="tl"></div></div>
+        <div id="ptoast" class="bubble qtoast" hidden role="status"></div>
+        <div id="pmenu" class="bubble qmenu" hidden role="menu" aria-label="Adsum quick actions"></div>
       </section>
 
       <main id="card" class="card" aria-label="Adsum">
+        <div class="sheen"><i id="sheen"></i></div>
         <div class="ring"><i></i></div>
         <header id="head" class="head">
           <div class="brand"><span class="mk" id="hmark"></span><span id="aname">Adsum</span></div>
@@ -53,12 +56,13 @@
         <div id="tray" class="tray none">
           <div id="chips" class="chips"></div>
           <div id="slash" class="slash" hidden role="listbox"></div>
-          <button id="fullness" class="fullness" tabindex="-1" aria-label="Context size"><svg viewBox="0 0 24 24"><circle class="bg" cx="12" cy="12" r="9" /><circle class="fg" id="fullfg" cx="12" cy="12" r="9" stroke-dasharray="56.55" stroke-dashoffset="56.55" /></svg></button>
+          <button id="fullness" class="fullness" tabindex="-1" aria-label="Context size"><svg viewBox="0 0 24 24"><circle class="bg" cx="12" cy="12" r="8" /><circle class="fg" id="fullfg" cx="12" cy="12" r="8" stroke-dasharray="50.27" stroke-dashoffset="50.27" /></svg><span id="fulltxt"></span></button>
         </div>
 
         <div id="composer" class="composer">
           <button id="b-mark" class="mark" title="Open the conversation" aria-label="Open the conversation"></button>
           <textarea id="q" rows="1" placeholder="Ask anything…" spellcheck="true" aria-label="Ask Adsum"></textarea>
+          <div id="ptt" class="ptt" hidden aria-live="polite"><span class="pwave"><i></i><i></i><i></i><i></i><i></i></span><span id="ptttext">Listening… release to send</span></div>
           <div id="senses" class="senses" role="group" aria-label="Senses"></div>
           <button id="b-send" class="send" title="Send (Enter)" aria-label="Send" disabled></button>
         </div>

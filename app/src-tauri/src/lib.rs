@@ -23,6 +23,9 @@ mod vision;
 mod ctx;
 mod chats;
 mod mock;
+mod ptt;
+mod fonts;
+mod autopilot;
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -55,6 +58,8 @@ struct Line {
     who: &'static str,
     text: String,
     speaker: Option<String>,
+    /// autopilot: not work-related content, kept for asks but never condensed or stored in memory
+    low: bool,
 }
 
 pub(crate) struct AppState {
@@ -157,7 +162,7 @@ fn start_audio(app: &AppHandle, st: &Arc<AppState>, who: &'static str) -> Result
         if let Some(sp) = &speaker {
             memory::note_speaker(sp);
         }
-        t.push(Line { at: Instant::now(), wall: condense::wall_now(), seq: condense::next_seq(), who, text, speaker });
+        t.push(Line { at: Instant::now(), wall: condense::wall_now(), seq: condense::next_seq(), who, text, speaker, low: autopilot::is_low(who) });
         // self-cleaning: the background condenser replaces old lines with a summary; this is the hard cap
         let chars: Vec<usize> = t.iter().map(|l| l.text.len() + 24).collect();
         let n = condense::cap_drop(&chars);
@@ -240,6 +245,7 @@ pub fn toggle_panel(app: &AppHandle) {
 
 #[tauri::command(async)]
 fn set_sense(app: AppHandle, st: St, name: String, on: bool) -> Result<(), String> {
+    autopilot::user_set(&name, on); // a sense the user switches by hand is theirs: autopilot never touches it
     apply_sense(&app, &st, &name, on)
 }
 
@@ -300,6 +306,56 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
                 orb::set_opacity(v as f32 / 100.0);
             }
             "captions" => s.captions = value.as_bool().ok_or("captions must be a bool")?,
+            "orb_idle" => {
+                let v = value.as_str().unwrap_or("");
+                if !matches!(v, "stay" | "dock" | "hidden") {
+                    return Err("must be stay, dock or hidden".into());
+                }
+                s.orb_idle = v.into();
+                orb::set_idle_mode(v);
+            }
+            "glass" => {
+                let v = value.as_str().unwrap_or("");
+                if !matches!(v, "frost" | "tint" | "solid") {
+                    return Err("must be frost, tint or solid".into());
+                }
+                s.glass = v.into();
+                panel::glass_changed(&app, v);
+            }
+            "quick_actions" => {
+                let v: Vec<String> = value.as_array().ok_or("quick_actions must be a list")?.iter().filter_map(|x| x.as_str()).map(|x| x.trim().chars().take(400).collect::<String>()).filter(|x| !x.is_empty()).take(6).collect();
+                s.quick_actions = if v.is_empty() { tiering::default_quick_actions() } else { v };
+            }
+            "font_ui" | "font_answer" | "font_code" | "font_caption" => {
+                // a family name only: letters, digits, spaces and a few safe marks (it goes into CSS)
+                let v: String = value.as_str().ok_or("font must be a string")?.trim().chars().filter(|c| c.is_alphanumeric() || " -_.&'".contains(*c)).take(80).collect();
+                let d = tiering::Settings::default();
+                let v = if v.is_empty() { match key.as_str() { "font_ui" => d.font_ui, "font_answer" => d.font_answer, "font_code" => d.font_code, _ => d.font_caption } } else { v };
+                match key.as_str() {
+                    "font_ui" => s.font_ui = v,
+                    "font_answer" => s.font_answer = v,
+                    "font_code" => s.font_code = v,
+                    _ => s.font_caption = v,
+                }
+            }
+            "text_scale" => s.text_scale = value.as_f64().ok_or("text_scale must be a number")?.round().clamp(90.0, 130.0) as u32,
+            "accent" => {
+                // UI accent for chrome only (never the brand art): "" = brand teal, else #rrggbb
+                let v = value.as_str().ok_or("accent must be a string")?.trim().to_string();
+                if !(v.is_empty() || (v.len() == 7 && v.starts_with('#') && v[1..].chars().all(|c| c.is_ascii_hexdigit()))) {
+                    return Err("accent must be a #rrggbb colour".into());
+                }
+                s.accent = v;
+            }
+            "autopilot" => s.autopilot = value.as_bool().ok_or("autopilot must be a bool")?,
+            "autopilot_smart" => s.autopilot_smart = value.as_bool().ok_or("autopilot_smart must be a bool")?,
+            "autopilot_level" => {
+                let v = value.as_str().unwrap_or("");
+                if !matches!(v, "gentle" | "balanced" | "strict") {
+                    return Err("must be gentle, balanced or strict".into());
+                }
+                s.autopilot_level = v.into();
+            }
             _ => return Err(format!("unknown setting {key}")),
         }
         s.save();
@@ -402,6 +458,7 @@ fn peek(app: AppHandle, st: St) -> Result<serde_json::Value, String> {
 #[tauri::command(async)]
 fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>, exclude: Option<Vec<String>>) -> Result<ask::AskResult, String> {
     orb::set_busy(true);
+    autopilot::note_ask();
     let r = match mock::ask(&app, &st, &question) {
         Some(r) => r,
         None => ask_run(app, st, question, camera_jpeg_b64, exclude),
@@ -635,10 +692,8 @@ pub fn run() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, sc, ev| {
-                    if ev.state() != ShortcutState::Pressed {
-                        return;
-                    }
-                    panel::on_shortcut(app, sc);
+                    // released matters only for hold-to-talk (panel::on_shortcut ignores it for the rest)
+                    panel::on_shortcut(app, sc, ev.state() == ShortcutState::Pressed);
                 })
                 .build(),
         )
@@ -647,7 +702,7 @@ pub fn run() {
             set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask, thread::get_thread, thread::new_chat,
             panel::set_hotkey, panel::hotkey_table, panel::suggest_hotkey_for_name, panel::take_focus_ask,
             memory::memory_info, memory::memory_delete, memory::memory_forget_all, hints::get_hint, hints::hint_accept, hints::hint_snooze, diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export,
-            panel::surface_size, panel::surface_peek, panel::surface_state, panel::surface_reattach, panel::open_settings_window,
+            panel::surface_size, panel::surface_peek, panel::surface_state, panel::surface_reattach, panel::open_settings_window, panel::insert_into_app, panel::surface_open, panel::resume_senses, fonts::list_fonts, autopilot::autopilot_state, autopilot::autopilot_info, autopilot::autopilot_pin, autopilot::autopilot_snooze, autopilot::autopilot_stop_all,
             ctx::preview_context, ctx::ctx_pin, ctx::ctx_remove_file, ctx::ctx_after_ask, ctx::ctx_new_chat, ctx::chat_continue, chats::chat_list, chats::chat_get, chats::chat_delete
         ])
         .setup(move |app| {
@@ -694,6 +749,7 @@ pub fn run() {
                 }
             });
             mock::start_transcript(&h, &state);
+            mock::start_ui_demo(&h);
             Ok(())
         })
         .on_window_event(|w, ev| {

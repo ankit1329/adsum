@@ -13,7 +13,8 @@ You are a continuous assistant in an ongoing session: the conversation so far is
 Transcript lines look like [HH:MM:SS Label] text (local clock times; the session context states the UTC offset); the label is Me (the user's microphone), Them (system audio: all remote people mixed into one stream) or a speaker name. An earlier part of a long session may appear as a condensed summary. \
 Transcripts come from local speech recognition and may misspell names and terms; correct them from context and the glossary below. \
 When referring to remote people, use names visible on screen (participant tiles, captions, speaker highlight) when it is clear who spoke; \
-otherwise say Person 1, Person 2, and so on, or use whatever cue is available (for example 'the presenter'). Never guess a name."
+otherwise say Person 1, Person 2, and so on, or use whatever cue is available (for example 'the presenter'). Never guess a name.\n\n\
+End every answer with one final line, exactly: `Follow-ups: <q1> | <q2> | <q3>` with 2 or 3 short questions (under 8 words each) the user is likely to ask next. No other text after it."
     );
     if !user.trim().is_empty() {
         t += &format!("\n\nThe user's name is {}. 'Me' lines are the user.", user.trim());

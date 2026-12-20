@@ -586,7 +586,8 @@ pub fn note_speaker(label: &str) {
 
 fn gather(st: &Arc<AppState>, a: &Active, ended: u64) -> Input {
     let t = st.transcript.lock(); // lock order: transcript, then summary
-    let rl: Vec<crate::condense::RLine> = t.iter().map(|l| crate::condense::RLine { wall: l.wall, label: l.speaker.clone().unwrap_or_else(|| l.who.to_string()), text: l.text.clone() }).collect();
+    // autopilot's low-value lines are never summarised into memory
+    let rl: Vec<crate::condense::RLine> = t.iter().filter(|l| !l.low).map(|l| crate::condense::RLine { wall: l.wall, label: l.speaker.clone().unwrap_or_else(|| l.who.to_string()), text: l.text.clone() }).collect();
     let mut people = a.people.clone();
     for l in t.iter() {
         if let Some(s) = &l.speaker {

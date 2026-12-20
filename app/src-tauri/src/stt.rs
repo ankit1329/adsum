@@ -332,6 +332,7 @@ pub fn spawn_segmenter_timed(
                         let t = stt.transcribe(seg);
                         let secs = t0.elapsed().as_secs_f32();
                         crate::diag::event("seg", serde_json::json!({"who": who, "dur_s": (dur * 100.0).round() / 100.0, "stt_ms": (secs * 1000.0).round(), "rtf": ((secs / dur.max(0.01)) * 1000.0).round() / 1000.0, "chars": t.chars().count(), "model": stt.model_name}));
+                        crate::autopilot::note_segment(who, dur, &t);
                         if !t.is_empty() {
                             on_line(who, t, start, end);
                         }
@@ -348,6 +349,7 @@ pub fn spawn_segmenter_timed(
                     let rms = (f.iter().map(|v| v * v).sum::<f32>() / FRAME as f32).sqrt();
                     let thr = (noise * 3.0).max(0.008);
                     snr.frame(rms * rms, rms > thr);
+                    crate::autopilot::note_vad(who, rms > thr);
                     tick += 1;
                     if tick % 10 == 0 {
                         meter.set(snr.db());

@@ -23,7 +23,7 @@ const ANSWER: &str = "Here is what I picked up from the call and your screen:\n\
 3. Re-run the latency test on the new build\n\n\
 The query you had open counts active users per day:\n\n\
 ```sql\nSELECT day, COUNT(DISTINCT user_id) AS active\nFROM events\nGROUP BY day\nORDER BY day DESC;\n```\n\n\
-Want me to turn this into an email to the team?";
+Want me to turn this into an email to the team?\n\nFollow-ups: Draft the email to the team | What is the latency target? | Who reviews the release note?";
 
 /// Stream a canned answer. Returns None when the mock is off.
 pub fn ask(app: &AppHandle, st: &Arc<AppState>, question: &str) -> Option<Result<crate::ask::AskResult, String>> {
@@ -86,6 +86,28 @@ const LINES: [(&str, &str); 6] = [
     ("Daniel", "Great, I'll send the checklist after this call."),
 ];
 
+/// ADSUM_UI_DEMO=1: a hands-free UI run for screenshots and perf checks (never takes the keyboard):
+/// opens the surface after 3 s, asks two mock questions, then collapses it after ~40 s.
+pub fn start_ui_demo(app: &AppHandle) {
+    let Ok(v) = std::env::var("ADSUM_UI_DEMO") else { return };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let s = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+        s(3000);
+        crate::panel::open_quiet(&app);
+        s(4000);
+        if v.contains("ask") {
+            let _ = app.emit_to("panel", "dev-ask", "Summarize the call and what is on my screen");
+            s(14000);
+            let _ = app.emit_to("panel", "dev-ask", "short: and the budget?");
+        }
+        s(20000);
+        if v.contains("hide") {
+            crate::panel::hide(&app);
+        }
+    });
+}
+
 pub fn start_transcript(app: &AppHandle, st: &Arc<AppState>) {
     if std::env::var("ADSUM_MOCK_TRANSCRIPT").map(|v| v != "1").unwrap_or(true) {
         return;
@@ -101,7 +123,7 @@ pub fn start_transcript(app: &AppHandle, st: &Arc<AppState>) {
             let who: &'static str = if sp == "Me" { "Me" } else { "Them" };
             let speaker = (sp != "Me").then(|| sp.to_string());
             let _ = app.emit("transcript", json!({"who": who, "text": text, "speaker": speaker}));
-            st.transcript.lock().push(Line { at: Instant::now(), wall: crate::condense::wall_now(), seq: crate::condense::next_seq(), who, text: text.to_string(), speaker });
+            st.transcript.lock().push(Line { at: Instant::now(), wall: crate::condense::wall_now(), seq: crate::condense::next_seq(), who, text: text.to_string(), speaker, low: false });
             crate::orb::set_level(0.12);
             i += 1;
             std::thread::sleep(Duration::from_millis(if i % 6 == 0 { 14_000 } else { 2600 }));

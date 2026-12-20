@@ -12,3 +12,10 @@ app/src-tauri/target-diag/
 app/src-tauri/target-hints/
 app/src-tauri/target-wire/
 app/src-tauri/target-mem/
+app/src-tauri/target-files/
+app/src-tauri/target-ui/
+app/src-tauri/target-thread/
+app/src-tauri/target-orb/
+app/src-tauri/target-recall/
+app/src-tauri/target-redesign/
+app/src-tauri/target-sttw/

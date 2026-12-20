@@ -18,7 +18,7 @@ serde_json = "1"
 cpal = "0.15"
 sherpa-onnx = "2.0.4"
 xcap = "0.0.14"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 keyring = { version = "3", features = ["windows-native"] }
 base64 = "0.22"
@@ -31,7 +31,7 @@ windows = { version = "0.58", features = [
   "Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Globalization", "Foundation", "Foundation_Collections",
   "Win32_Foundation", "Win32_System_WinRT", "Win32_System_Console",
   "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading",
-  "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole", "Win32_System_Registry", "Win32_Media_Audio",
+  "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole", "Win32_System_Registry", "Win32_Media_Audio", "Data_Pdf", "Storage",
 ] }
 
 [profile.release]

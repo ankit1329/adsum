@@ -301,6 +301,7 @@ fn view_json(h: Option<&HintView>) -> Value {
 
 fn publish(app: &AppHandle, h: Option<&HintView>) {
     crate::orb::set_hint(h.is_some());
+    crate::panel::hint_changed(app, h.is_some());
     let _ = app.emit("hint", view_json(h));
 }
 

@@ -21,6 +21,23 @@ enum Engine {
     Offline(OfflineRecognizer),
     /// Streaming transducer (e.g. Zipformer): audio is fed in chunks.
     Online(OnlineRecognizer),
+    /// Recognizer living in a child process (`sttw`), so its memory goes back to the OS when dropped.
+    Worker(crate::sttw::WorkerStt),
+}
+
+/// Load for the app: in a worker process unless ADSUM_STT_INPROC=1 or the worker cannot start (two tries).
+pub fn load_managed(dir: &Path) -> Result<Stt, String> {
+    if std::env::var("ADSUM_STT_INPROC").map(|v| v == "1").unwrap_or(false) {
+        return load(dir);
+    }
+    match crate::sttw::WorkerStt::start(dir) {
+        Ok((w, model_name)) => Ok(Stt { rec: Engine::Worker(w), model_name }),
+        Err(e) => {
+            eprintln!("[stt] worker failed to start ({e}); loading in-process");
+            crate::diag::event("stt_worker", serde_json::json!({"action": "fallback_inproc", "err": e}));
+            load(dir)
+        }
+    }
 }
 
 pub struct Stt {
@@ -161,6 +178,7 @@ impl Stt {
     /// Transcript plus, for streaming models, a note on partial-result latency.
     pub fn transcribe_info(&self, samples: &[f32]) -> (String, Option<String>) {
         match &self.rec {
+            Engine::Worker(w) => (w.transcribe(0, samples), None),
             Engine::Offline(rec) => {
                 let s = rec.create_stream();
                 s.accept_waveform(16_000, samples);

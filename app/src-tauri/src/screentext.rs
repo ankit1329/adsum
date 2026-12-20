@@ -247,7 +247,7 @@ pub fn gather(app: &AppHandle, block_list: &str, last_hash: &Mutex<Option<u64>>,
     }
     let canvas = is_canvas(&appname, &title);
     let explorer = class_of(hwnd) == "CabinetWClass";
-    let uia = if canvas { None } else { Some(read_window_text(hwnd, explorer, UIA_TIMEOUT)) };
+    let uia = if canvas { None } else { Some(read_window_text(hwnd, false, UIA_TIMEOUT)) };
     let (uia_chars, uia_ms) = match &uia {
         Some(Ok(u)) => (u.text.chars().count(), u.ms),
         _ => (0, 0),
@@ -322,35 +322,51 @@ pub fn gather(app: &AppHandle, block_list: &str, last_hash: &Mutex<Option<u64>>,
 
     // the file on screen: only when the question points at it, or the visible text is cut off
     let refers = winfile::refers_to_file(question);
-    if refers || uia_truncated {
-        let resolved: Result<std::path::PathBuf, String> = if explorer {
-            match &uia {
-                Some(Ok(UiaText { explorer: Some((Some(f), Some(sel))), .. })) => winfile::resolve_explorer(std::path::Path::new(f), sel),
-                _ => Err("no Explorer selection".into()),
-            }
-        } else {
-            match winfile::parse_title(&title, &appname) {
-                Some(t) => winfile::resolve(&t),
-                None => Err("window title does not name a file".into()),
-            }
+    let mentions = !winfile::mentioned_names(question).is_empty();
+    if refers || uia_truncated || mentions {
+        let t_file = Instant::now();
+        let ex = if explorer { Some(winfile::explorer_state_or_title(hwnd, &title)) } else { None };
+        let title_file = winfile::parse_title(&title, &appname);
+        let resolved = match &ex {
+            Some(Err(e)) => Err(format!("Explorer: {e}")),
+            _ => winfile::locate(question, ex.as_ref().and_then(|r| r.as_ref().ok()), title_file.as_ref(), refers || uia_truncated),
         };
         match resolved {
-            Ok(p) if guard::is_blocked(block_list, "", &p.to_string_lossy()) => s.notes.push("file on screen: blocked path, not read".into()),
-            Ok(p) => match winfile::read_for_model(&p, anchor.as_deref()) {
-                Ok((text, note)) => {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    crate::diag::event("file", json!({"ftype": p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default(), "size": std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0), "truncated": note.contains("trunc"), "resolved": true, "origin": "on_screen"}));
-                    if crate::diag::dev_on() {
-                        crate::diag::dev_json("file-text", &json!({"name": name, "note": note, "text": text}));
+            Ok((paths, how)) => {
+                for p in paths {
+                    if guard::is_blocked(block_list, "", &p.to_string_lossy()) {
+                        s.notes.push("file on screen: blocked path, not read".into());
+                        continue;
                     }
-                    note_file(s, format!("--- file open on screen: {name} ({note})\n{text}\n"));
-                    s.notes.push(format!("file on screen read from disk: {note}"));
+                    let left = winfile::ASK_BUDGET.saturating_sub(s.files.as_ref().map(|f| f.chars().count()).unwrap_or(0));
+                    if left < 1500 {
+                        s.notes.push("file not read: per-ask file budget used up".into());
+                        continue;
+                    }
+                    if p.extension().map(|e| winfile::is_image_ext(&e.to_string_lossy().to_lowercase())).unwrap_or(false) {
+                        s.notes.push(format!("image file {} found; pictures are sent from dropped files only", p.file_name().unwrap_or_default().to_string_lossy()));
+                        continue;
+                    }
+                    match winfile::read_for_model(&p, anchor.as_deref(), question, left.min(winfile::FILE_BUDGET)) {
+                        Ok((text, note)) => {
+                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            crate::diag::event("file", json!({"ftype": p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default(), "size": std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0), "truncated": note.contains("trunc") || note.contains("relevant"), "resolved": true, "origin": how}));
+                            if crate::diag::dev_on() {
+                                crate::diag::dev_json("file-text", &json!({"name": name, "note": note, "text": text}));
+                            }
+                            note_file(s, format!("--- file ({how}): {name} ({note})\n{text}\n"));
+                            s.notes.push(format!("file ({how}) read from disk: {note}, {} ms", t_file.elapsed().as_millis()));
+                        }
+                        Err(e) => s.notes.push(format!("file ({how}) not read: {e}")),
+                    }
                 }
-                Err(e) => s.notes.push(format!("file on screen not read: {e}")),
-            },
+            }
             Err(e) => {
-                crate::diag::event("file", json!({"ftype": null, "size": 0, "truncated": false, "resolved": false, "origin": "on_screen", "err": e}));
-                s.notes.push(format!("file on screen not resolved: {e}"));
+                // only worth a note when the user pointed at a file; a bare Explorer window with no file question stays quiet
+                if refers || mentions || uia_truncated {
+                    crate::diag::event("file", json!({"ftype": null, "size": 0, "truncated": false, "resolved": false, "origin": "on_screen", "err": e}));
+                    s.notes.push(format!("file not resolved: {e}"));
+                }
             }
         }
     }
@@ -366,6 +382,11 @@ pub fn gather(app: &AppHandle, block_list: &str, last_hash: &Mutex<Option<u64>>,
 // ------------------------------------------------------------------ probe (dev): timings per window, lengths only
 
 pub fn probe() {
+    // `--screen-probe "question"`: only the file lookup for that question (Explorer windows + named files)
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(q) = args.iter().position(|a| a == "--screen-probe").and_then(|i| args.get(i + 1)) {
+        return file_probe(q);
+    }
     let list = crate::tiering::Settings::load().block_list;
     let me = std::process::id();
     let wins = xcap::Window::all().unwrap_or_default();
@@ -379,7 +400,7 @@ pub fn probe() {
         let hwnd = w.id() as isize;
         let explorer = class_of(hwnd) == "CabinetWClass";
         let t = Instant::now();
-        let uia = read_window_text(hwnd, explorer, Duration::from_millis(1500));
+        let uia = read_window_text(hwnd, false, Duration::from_millis(1500));
         let wall = t.elapsed().as_millis();
         let u = match &uia {
             Ok(u) => format!("{} / {} ms (wall {wall}) / {} / trunc={}", u.text.chars().count(), u.ms, u.method, u.truncated),
@@ -393,9 +414,13 @@ pub fn probe() {
             Err(e) => format!("ERR {e}"),
         };
         let f = if explorer {
-            match &uia {
-                Ok(UiaText { explorer: Some((Some(f), Some(sel))), .. }) => winfile::resolve_explorer(std::path::Path::new(f), sel).map(|p| format!("explorer -> {}", p.file_name().unwrap_or_default().to_string_lossy())).unwrap_or_else(|e| e),
-                _ => "explorer: no selection/path".into(),
+            let t = Instant::now();
+            match winfile::explorer_state(hwnd) {
+                Ok(st) => {
+                    let sel: Vec<String> = st.selected.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+                    format!("explorer (COM {} ms): folder={:?} selected={:?}", t.elapsed().as_millis(), st.folder, sel)
+                }
+                Err(e) => format!("explorer error: {e}"),
             }
         } else {
             match winfile::parse_title(&title, &app) {
@@ -407,6 +432,36 @@ pub fn probe() {
             }
         };
         println!("{app} | no | UIA {u} | OCR {o} | {f}");
+    }
+}
+
+/// --file-probe "question text": what would be read for that question with the foreground/Explorer windows as they are now (lengths only).
+pub fn file_probe(question: &str) {
+    println!("names mentioned: {:?}", winfile::mentioned_names(question));
+    for w in xcap::Window::all().unwrap_or_default().iter().filter(|w| w.process_id() != std::process::id() && !w.is_minimized() && w.width() > 100) {
+        let hwnd = w.id() as isize;
+        if class_of(hwnd) != "CabinetWClass" {
+            continue;
+        }
+        let t = Instant::now();
+        let st = winfile::explorer_state_or_title(hwnd, w.title());
+        println!("Explorer window \"{}\": state in {} ms: {:?}", w.title(), t.elapsed().as_millis(), st.as_ref().map(|s| (&s.folder, s.selected.len())));
+        let r = winfile::locate(question, st.as_ref().ok(), None, false);
+        match r {
+            Ok((paths, how)) => {
+                for p in paths {
+                    match winfile::read_for_model(&p, None, question, winfile::FILE_BUDGET) {
+                        Ok((text, note)) => println!("  -> {} via {how}: {note}, {} chars", p.display(), text.chars().count()),
+                        Err(e) => println!("  -> {} via {how}: not read: {e}", p.display()),
+                    }
+                }
+            }
+            Err(e) => println!("  not resolved: {e}"),
+        }
+    }
+    match winfile::locate(question, None, None, false) {
+        Ok((paths, how)) => println!("without Explorer: {} via {how}", paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; ")),
+        Err(e) => println!("without Explorer: {e}"),
     }
 }
 

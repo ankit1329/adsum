@@ -126,19 +126,31 @@ pub fn plan_condense(summary_chars: usize, lines_chars: &[usize]) -> Option<usiz
     (keep_from > 0).then_some(keep_from)
 }
 
+fn haiku_req(system: &str, user: String, max_tokens: u32) -> Value {
+    json!({"model": HAIKU, "max_tokens": max_tokens, "output_config": {"effort": "low"}, "system": system, "messages": [{"role":"user","content": user}]})
+}
+
+/// Fold the oldest chat turns into a short "earlier in this chat" summary (budget is checked by the caller).
+pub fn fold_chat(prev: &str, turns: &str) -> Result<(String, f64), String> {
+    let body = haiku_req("You maintain a short running summary of the earlier part of a chat between a user and a live desktop assistant. \
+Merge the existing summary with the new chat turns. Keep the user's questions, key facts the assistant read from the screen, files or transcript, answers given, names, numbers and open threads; drop filler. \
+Output only the summary as terse bullet points, under 400 words.",
+        format!("Existing summary:\n{}\n\nChat turns to fold in:\n{}", if prev.trim().is_empty() { "(none)" } else { prev.trim() }, turns), 1000);
+    call_haiku_body(&body)
+}
+
 fn haiku_body(summary: &str, lines: &str) -> Value {
-    json!({
-        "model": HAIKU,
-        "max_tokens": 1500,
-        "output_config": {"effort": "low"},
-        "system": "You maintain a running summary of a live conversation transcript (speech recognition, may misspell names). \
+    haiku_req("You maintain a running summary of a live conversation transcript (speech recognition, may misspell names). \
 Merge the existing summary with the new transcript lines into one updated summary. Keep who said what, decisions, numbers, names, dates and action items; \
 drop filler and small talk. Use the speaker labels as given. Output only the summary as terse bullet points, under 700 words.",
-        "messages": [{"role":"user","content": format!("Existing summary:\n{}\n\nNew transcript lines:\n{}", if summary.trim().is_empty() {"(none)"} else {summary.trim()}, lines)}]
-    })
+        format!("Existing summary:\n{}\n\nNew transcript lines:\n{}", if summary.trim().is_empty() {"(none)"} else {summary.trim()}, lines), 1500)
 }
 
 fn call_haiku(summary: &str, lines: &str) -> Result<(String, f64), String> {
+    call_haiku_body(&haiku_body(summary, lines))
+}
+
+fn call_haiku_body(body: &Value) -> Result<(String, f64), String> {
     let key = crate::ask::get_key().ok_or("no key")?;
     let resp = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -148,7 +160,7 @@ fn call_haiku(summary: &str, lines: &str) -> Result<(String, f64), String> {
         .header("x-api-key", key)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
-        .body(haiku_body(summary, lines).to_string())
+        .body(body.to_string())
         .send()
         .map_err(|e| format!("network: {e}"))?;
     let status = resp.status();

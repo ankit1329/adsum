@@ -13,6 +13,7 @@ pub fn run() {
         let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
     if std::env::var("ADSUM_SELFTEST_PIPE").is_ok() { return pipeline(); }
+    if let Ok(d) = std::env::var("ADSUM_SELFTEST_WORKER") { return worker_probe(&d); }
     if let Ok(d) = std::env::var("ADSUM_SELFTEST_MEM") { return mem_probe(&d); }
     if let Ok(d) = std::env::var("ADSUM_SELFTEST_RECHECK") { return recheck_probe(&d); }
     println!("== Adsum selftest ==");
@@ -119,6 +120,37 @@ pub fn private_mb() -> f64 {
         let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
         c.PrivateUsage as f64 / 1048576.0
     }
+}
+
+/// ADSUM_SELFTEST_WORKER=<model folder>: main-process memory idle / with the worker / after it is dropped, and segment
+/// latency worker vs in-process (ADSUM_SELFTEST_WAV, ADSUM_SELFTEST_N runs, default 5).
+pub fn worker_probe(dir: &str) {
+    let wav = std::env::var("ADSUM_SELFTEST_WAV").ok().and_then(|f| read_wav_16k_mono(&f)).unwrap_or_default();
+    let n: usize = std::env::var("ADSUM_SELFTEST_N").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+    let seg = &wav[..wav.len().min(16_000 * 6)];
+    println!("main idle: {} MB", crate::diag::private_mb());
+    let p = std::path::Path::new(dir);
+    let t = Instant::now();
+    let m = match stt::load_managed(p) { Ok(m) => m, Err(e) => { println!("load error {e}"); return; } };
+    println!("worker load {:.2}s", t.elapsed().as_secs_f32());
+    let mut lat = vec![];
+    let mut txt = String::new();
+    for _ in 0..n { let t = Instant::now(); txt = m.transcribe(seg); lat.push(t.elapsed().as_millis()); }
+    println!("worker text: {txt}");
+    println!("worker latencies ms {lat:?}; main {} MB", crate::diag::private_mb());
+    drop(m);
+    std::thread::sleep(Duration::from_secs(3));
+    println!("main after worker dropped: {} MB", crate::diag::private_mb());
+    let t = Instant::now();
+    let m = stt::load(p).unwrap();
+    println!("inproc load {:.2}s", t.elapsed().as_secs_f32());
+    let mut lat = vec![];
+    for _ in 0..n { let t = Instant::now(); txt = m.transcribe(seg); lat.push(t.elapsed().as_millis()); }
+    println!("inproc text: {txt}");
+    println!("inproc latencies ms {lat:?}; main {} MB", crate::diag::private_mb());
+    drop(m);
+    std::thread::sleep(Duration::from_secs(3));
+    println!("main after inproc dropped: {} MB", crate::diag::private_mb());
 }
 
 /// ADSUM_SELFTEST_MEM=<model folder>: load, decode ADSUM_SELFTEST_WAV once, then sample private bytes for ADSUM_SELFTEST_HOLD s.

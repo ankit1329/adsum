@@ -720,12 +720,13 @@ static OPEN_EXPORT: AtomicBool = AtomicBool::new(false);
 /// Orb right-click -> Export diagnostics: opens the panel with the export dialog showing.
 pub fn open_export(app: &tauri::AppHandle) {
     use tauri::{Emitter, Manager};
-    if app.get_webview_window("panel").is_some() {
-        let _ = app.emit("open-export", ());
+    // the export dialog lives in the Settings window (Debug & diagnostics)
+    if app.get_webview_window("settings").is_some() {
+        let _ = app.emit_to("settings", "open-export", ());
     } else {
         OPEN_EXPORT.store(true, Ordering::SeqCst);
-        crate::toggle_panel(app);
     }
+    crate::panel::open_settings(app, Some("debug".into()));
 }
 
 /// The panel asks once on load whether it was opened for the export dialog.

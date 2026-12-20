@@ -1,4 +1,5 @@
 mod ask;
+mod thread;
 mod audio;
 mod condense;
 mod memory;
@@ -14,9 +15,14 @@ mod screentext;
 mod winfile;
 mod meeting;
 mod orb;
+mod panel;
 mod selftest;
+mod sttw;
 mod stt;
 mod vision;
+mod ctx;
+mod chats;
+mod mock;
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -67,6 +73,8 @@ pub(crate) struct AppState {
     last_answer: Mutex<(String, String)>,
     /// Running Haiku summary of the condensed (discarded) oldest transcript lines.
     summary: Mutex<String>,
+    /// Chat thread (survives panel close/reopen); cleared when the session ends or by new_chat.
+    thread: Mutex<thread::ThreadState>,
 }
 type St<'a> = State<'a, Arc<AppState>>;
 
@@ -93,7 +101,11 @@ fn snr_json(st: &AppState) -> serde_json::Value {
 fn emit_state(app: &AppHandle, st: &AppState) {
     let f = *st.flags.lock();
     let orb = orb_name(&f);
-    orb::set(orb);
+    orb::set_senses(f.mic || f.sys, f.screen, f.camera);
+    if f.mic || f.sys || f.screen || f.camera || f.files {
+        orb::set_paused(false);
+    }
+    panel::senses_changed(app, f.mic || f.sys);
     let status = st.stt_status.lock().clone();
     let _ = app.emit("state", json!({"flags": f, "orb": orb, "stt": status, "tier": tier_id(st), "snr": snr_json(st)}));
     let tray = match orb { "ears" => "listening", "eyes" | "camera" => "seeing", "full" => "full", _ => "idle" };
@@ -208,45 +220,20 @@ fn apply_sense_inner(app: &AppHandle, st: &Arc<AppState>, name: &str, on: bool) 
 
 pub(crate) fn pause_all(app: &AppHandle, st: &Arc<AppState>) {
     diag::event("pause_all", json!({}));
+    panel::remember_set(st); // so "resume" (pause / all hotkeys) can restore what was on
     st.mic.stop();
     st.sys.stop();
     meeting::stop();
     *st.flags.lock() = Flags::default();
     release_stt(app, st);
     emit_state(app, st);
+    orb::set_paused(true); // desaturated until any sense is turned on again (emit_state clears it)
     memory::sense_changed(st);
 }
 
 /// The panel webview exists only while open: created on open, destroyed on close.
 pub fn toggle_panel(app: &AppHandle) {
-    let app = app.clone();
-    std::thread::spawn(move || {
-        if let Some(p) = app.get_webview_window("panel") {
-            let _ = p.destroy();
-            return;
-        }
-        diag::event("panel_open", json!({}));
-        let Ok(p) = WebviewWindowBuilder::new(&app, "panel", WebviewUrl::App("panel.html".into()))
-            .title("Adsum panel")
-            .inner_size(380.0, 560.0)
-            .decorations(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .visible(false)
-            .build()
-        else {
-            return;
-        };
-        if let (Some((l, t, r, _)), Ok(ps)) = (orb::rect(), p.outer_size()) {
-            let gap = 8;
-            let x = if l > ps.width as i32 + gap { l - ps.width as i32 - gap } else { r + gap };
-            let y = t.min(orb::screen_height() - ps.height as i32 - 48).max(0);
-            let _ = p.set_position(PhysicalPosition::new(x, y));
-        }
-        let _ = p.show();
-        let _ = p.set_focus();
-    });
+    panel::toggle(app);
 }
 
 // ---------------------------------------------------------------- commands
@@ -307,6 +294,12 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
                 }
                 s.budget_usd = v;
             }
+            "orb_opacity" => {
+                let v = value.as_f64().ok_or("orb_opacity must be a number")?.round().clamp(50.0, 100.0) as u32;
+                s.orb_opacity = v;
+                orb::set_opacity(v as f32 / 100.0);
+            }
+            "captions" => s.captions = value.as_bool().ok_or("captions must be a bool")?,
             _ => return Err(format!("unknown setting {key}")),
         }
         s.save();
@@ -342,17 +335,13 @@ fn get_state(st: St) -> serde_json::Value {
     let files: Vec<_> = st.files.lock().iter().map(|i| json!({"name": i.name, "kind": i.kind, "size": i.size, "text": i.text.is_some(), "truncated": i.truncated})).collect();
     let (answer, stats) = st.last_answer.lock().clone();
     let (settings, installed) = (st.settings.lock().clone(), Tier::ALL.iter().filter(|t| stt::models_dir().and_then(|d| models::find(&d, **t)).is_some()).map(|t| t.id()).collect::<Vec<_>>());
-    json!({"flags": f, "orb": orb_name(&f), "stt": *st.stt_status.lock(), "tier": tier_id(&st), "snr": snr_json(&st), "settings": settings, "installed": installed, "key": ask::get_key().is_some(), "usage": usage::summary(st.settings.lock().budget_usd), "meeting": meeting::status(),
+    json!({"flags": f, "orb": orb_name(&f), "stt": *st.stt_status.lock(), "tier": tier_id(&st), "snr": snr_json(&st), "settings": settings, "installed": installed, "key": ask::get_key().is_some() || mock::on(), "usage": usage::summary(st.settings.lock().budget_usd), "meeting": meeting::status(),
            "transcript": tr, "files": files, "answer": answer, "stats": stats})
 }
 
 #[tauri::command]
 fn hide_panel(app: AppHandle) {
-    if let Some(p) = app.get_webview_window("panel") {
-        std::thread::spawn(move || {
-            let _ = p.destroy();
-        });
-    }
+    panel::hide(&app);
 }
 
 
@@ -408,11 +397,28 @@ fn peek(app: AppHandle, st: St) -> Result<serde_json::Value, String> {
     }))
 }
 
+/// The ask command: orb busy light around the whole ask, the dev mock, and the context tray's exclusions
+/// ("screen", "files", "transcript", "memory", "camera", "history": left out of this one ask).
 #[tauri::command(async)]
-fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>) -> Result<ask::AskResult, String> {
+fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>, exclude: Option<Vec<String>>) -> Result<ask::AskResult, String> {
+    orb::set_busy(true);
+    let r = match mock::ask(&app, &st, &question) {
+        Some(r) => r,
+        None => ask_run(app, st, question, camera_jpeg_b64, exclude),
+    };
+    orb::set_busy(false);
+    r
+}
+
+fn ask_run(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>, exclude: Option<Vec<String>>) -> Result<ask::AskResult, String> {
+    let ex = |what: &str| ctx::excluded(&exclude, what);
     use base64::Engine;
     usage::check_budget(st.settings.lock().budget_usd)?;
     let flags = *st.flags.lock();
+    thread::remember_app(&app);
+    thread::expire_if_idle(&st, !(flags.mic || flags.sys || flags.screen || flags.camera || flags.files));
+    let flags = Flags { screen: flags.screen && !ex("screen"), camera: flags.camera && !ex("camera"), files: flags.files && !ex("files"), ..flags };
+    let user_ts = thread::push(&st, "user", question.clone(), None, String::new());
     let mut s = ask::Senses::default();
     if flags.screen {
         let block_list = st.settings.lock().block_list.clone();
@@ -429,9 +435,9 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
             }
         }
     }
-    if flags.mic || flags.sys {
-        // optional accurate re-check of the last 30 s (Parakeet, then unloaded): replaces live lines of that window
-        let (re, note) = engine::recheck(&Some(app.clone()), &st);
+    if !ex("transcript") {
+        // the session transcript is included whenever the session has any, whichever senses are on now
+        let (re, note) = if flags.mic || flags.sys { engine::recheck(&Some(app.clone()), &st) } else { (vec![], None) };
         if let Some(n) = note {
             s.notes.push(n);
         }
@@ -452,16 +458,37 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
         }
     }
     if flags.files {
-        let f = st.files.lock();
+        let f: Vec<files::FileItem> = st.files.lock().clone();
         if !f.is_empty() {
             let mut out = String::new();
+            // at most 30k chars of file text per ask, shared by the text files; re-excerpted against this question
+            const ASK_FILE_CHARS: usize = 30_000;
+            let n_text = f.iter().filter(|i| i.jpeg.is_none()).count().max(1);
+            let budget = (ASK_FILE_CHARS / n_text).max(2000);
+            let img_from = f.iter().filter(|i| i.jpeg.is_some()).count().saturating_sub(2);
+            let mut img_seen = 0;
             for i in f.iter() {
                 out += &format!("--- {} ({}, {} bytes)\n", i.name, i.kind, i.size);
-                match &i.text {
+                if let Some(j) = &i.jpeg {
+                    if img_seen >= img_from {
+                        s.file_images.push((i.name.clone(), j.clone()));
+                        out += "(image: attached below)\n";
+                    } else {
+                        out += "(image: not attached, only the 2 most recent dropped images are sent)\n";
+                    }
+                    img_seen += 1;
+                    continue;
+                }
+                let text = match files::excerpt_for(&i.path, &question, budget) {
+                    Ok(t) => Some(t),
+                    Err(_) => i.text.clone(), // file moved or unreadable: fall back to the drop-time excerpt
+                };
+                match text {
                     Some(t) => {
-                        out += t;
-                        if i.truncated {
-                            out += "\n[truncated at 50 KB]";
+                        let excerpt = t.starts_with("[EXCERPT");
+                        out += &t;
+                        if excerpt || i.truncated {
+                            out += "\n(excerpt of a larger file; ask for a specific part)";
                         }
                         out += "\n";
                     }
@@ -479,11 +506,43 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
         s.user_name = cfg.user_name.clone();
         s.assistant_name = cfg.assistant_name.clone();
         s.glossary = cfg.glossary.clone();
-        if cfg.memory {
-            s.memory = memory::recall(&question, &cfg.glossary);
+        if cfg.memory && !ex("memory") {
+            // model-driven: index + search_memory tool; keyword pre-fetch only on strong signals (date word + name)
+            s.memory = memory::prefetch(&question, &cfg.glossary);
+            if memory::has_data() {
+                s.memory_index = memory::index_block();
+            }
         }
     }
-    let r = ask::send(&question, s);
+    let attach = thread::attach_text(&s);
+    let user_notes = (!s.notes.is_empty()).then(|| s.notes.join("; "));
+    thread::fold_if_needed(&st);
+    if !ex("history") {
+        s.history = thread::history(&st.thread.lock());
+    }
+    if let Some(e) = st.thread.lock().entries.iter_mut().rev().find(|e| e.turn.ts == user_ts) {
+        e.hist = thread::user_hist(&attach, &question);
+        e.turn.notes = user_notes;
+    }
+    // the assistant turn exists immediately (empty) and fills in as the answer streams
+    let turn_id = thread::push(&st, "assistant", String::new(), None, String::new());
+    let mut acc = String::new(); // whole answer so far
+    let mut pending = String::new(); // not yet emitted
+    let mut last_emit = Instant::now();
+    let r = ask::send(&question, s, &mut |d| {
+        acc.push_str(d);
+        pending.push_str(d);
+        if last_emit.elapsed() >= Duration::from_millis(33) {
+            thread::set_text(&st, turn_id, &acc, None);
+            let _ = app.emit("answer_delta", json!({"turn_id": turn_id, "text": std::mem::take(&mut pending)}));
+            last_emit = Instant::now();
+        }
+    }, &mut |t| {
+        let _ = app.emit("answer_status", json!({"turn_id": turn_id, "text": t}));
+    });
+    if !pending.is_empty() {
+        let _ = app.emit("answer_delta", json!({"turn_id": turn_id, "text": std::mem::take(&mut pending)}));
+    }
     if let Ok(a) = &r {
         // AskResult.input_tokens includes cache tokens; record the uncached part
         usage::record(a.input_tokens - a.cache_read_tokens - a.cache_write_tokens, a.output_tokens, a.cache_read_tokens, a.cache_write_tokens);
@@ -497,6 +556,19 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
         }
         a
     });
+    match &r {
+        Ok(a) => {
+            thread::set_text(&st, turn_id, &a.answer, Some(a.notes.join("; ")).filter(|n| !n.is_empty()));
+            thread::emit(&st);
+        }
+        Err(_) => {
+            // drop the unanswered question and its empty answer so roles keep alternating
+            thread::remove(&st, turn_id);
+            thread::remove(&st, user_ts);
+            thread::emit(&st);
+        }
+    }
+    let _ = app.emit("answer_done", json!({"turn_id": turn_id}));
     *st.last_answer.lock() = match &r {
         Ok(a) => (a.answer.clone(), format!("in {} / out {} tok, ${:.4}, {:.1}s, {} | {}", a.input_tokens, a.output_tokens, a.cost_usd, a.ms as f64 / 1000.0, a.model, a.notes.join("; "))),
         Err(e) => (e.clone(), String::new()),
@@ -529,10 +601,14 @@ pub(crate) fn new_state() -> Arc<AppState> {
         files: Mutex::new(vec![]),
         last_answer: Mutex::new((String::new(), String::new())),
         summary: Mutex::new(String::new()),
+        thread: Mutex::new(thread::ThreadState::default()),
     })
 }
 
 pub fn run() {
+    if let Some(i) = std::env::args().position(|a| a == "--stt-worker") {
+        return sttw::worker_main(&std::env::args().skip(i + 1).collect::<Vec<_>>());
+    }
     if std::env::args().any(|a| a == "--meeting-probe") {
         meeting::probe_once();
         return;
@@ -562,34 +638,29 @@ pub fn run() {
                     if ev.state() != ShortcutState::Pressed {
                         return;
                     }
-                    if sc.matches(Modifiers::CONTROL | Modifiers::ALT, Code::Space) {
-                        diag::event("hotkey", json!({"key": "ctrl+alt+space"}));
-                        toggle_panel(app);
-                    } else if sc.matches(Modifiers::CONTROL | Modifiers::ALT, Code::KeyP) {
-                        diag::event("hotkey", json!({"key": "ctrl+alt+p"}));
-                        let st = app.state::<Arc<AppState>>().inner().clone();
-                        pause_all(app, &st);
-                    }
+                    panel::on_shortcut(app, sc);
                 })
                 .build(),
         )
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
-            set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask,
-            memory::memory_info, memory::memory_delete, memory::memory_forget_all, hints::get_hint, hints::hint_accept, hints::hint_snooze, diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export
+            set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask, thread::get_thread, thread::new_chat,
+            panel::set_hotkey, panel::hotkey_table, panel::suggest_hotkey_for_name, panel::take_focus_ask,
+            memory::memory_info, memory::memory_delete, memory::memory_forget_all, hints::get_hint, hints::hint_accept, hints::hint_snooze, diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export,
+            panel::surface_size, panel::surface_peek, panel::surface_state, panel::surface_reattach, panel::open_settings_window,
+            ctx::preview_context, ctx::ctx_pin, ctx::ctx_remove_file, ctx::ctx_after_ask, ctx::ctx_new_chat, ctx::chat_continue, chats::chat_list, chats::chat_get, chats::chat_delete
         ])
         .setup(move |app| {
             let h = app.handle().clone();
             // shortcuts
-            let gs = app.global_shortcut();
-            let _ = gs.register(Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space));
-            let _ = gs.register(Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP));
+            panel::register_all(&h);
             // tray
             let menu = Menu::with_items(
                 app,
                 &[
-                    &MenuItem::with_id(app, "show", "Show panel", true, None::<&str>)?,
+                    &MenuItem::with_id(app, "show", "Ask Adsum", true, None::<&str>)?,
                     &MenuItem::with_id(app, "pause", "Pause all", true, None::<&str>)?,
+                    &MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?,
                     &MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?,
                 ],
             )?;
@@ -602,6 +673,7 @@ pub fn run() {
                 .on_menu_event(move |app, ev| match ev.id.as_ref() {
                     "show" => toggle_panel(app),
                     "pause" => pause_all(app, &st2),
+                    "settings" => panel::open_settings(app, None),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -616,21 +688,25 @@ pub fn run() {
                 std::thread::sleep(Duration::from_millis(100));
                 let f = *st4.flags.lock();
                 if f.mic || f.sys {
-                    let _ = h3.emit("levels", json!({"mic": st4.mic.take_level(), "sys": st4.sys.take_level(), "snr": snr_json(&st4), "tier": tier_id(&st4)}));
+                    let (mic, sys) = (st4.mic.take_level(), st4.sys.take_level());
+                    orb::set_level(mic.max(sys));
+                    let _ = h3.emit("levels", json!({"mic": mic, "sys": sys, "snr": snr_json(&st4), "tier": tier_id(&st4)}));
                 }
             });
+            mock::start_transcript(&h, &state);
             Ok(())
         })
         .on_window_event(|w, ev| {
             // camera is held by the panel webview: closing the panel releases it
-            if w.label() == "panel" && matches!(ev, WindowEvent::Destroyed) {
-                diag::event("panel_close", json!({}));
-                let app = w.app_handle().clone();
-                let st = app.state::<Arc<AppState>>().inner().clone();
-                orb::trim_memory();
-                let was = std::mem::replace(&mut st.flags.lock().camera, false);
-                if was {
-                    emit_state(&app, &st);
+            if w.label() == "panel" {
+                match ev {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        panel::on_close_requested(w.app_handle());
+                    }
+                    WindowEvent::Destroyed => panel::on_destroyed(w.app_handle()),
+                    WindowEvent::Moved(_) => panel::on_moved(w.app_handle()),
+                    _ => {}
                 }
             }
         })

@@ -4,6 +4,7 @@
   "scripts": {
     "build": "node build.js",
     "export": "node export.js",
+    "orb3d": "node orb3d.js",
     "all": "node build.js && node export.js"
   },
   "dependencies": {

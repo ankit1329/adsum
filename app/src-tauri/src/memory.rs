@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS sessions(
   id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, ended_at INTEGER, updated_at INTEGER NOT NULL,
   title TEXT NOT NULL DEFAULT '', apps TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', participants TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS sessions_started ON sessions(started_at);
-CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(title, summary, participants, content='sessions', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(title, summary, participants, content='sessions', content_rowid='id', tokenize='porter unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS s_ai AFTER INSERT ON sessions BEGIN
   INSERT INTO sessions_fts(rowid,title,summary,participants) VALUES (new.id,new.title,new.summary,new.participants); END;
 CREATE TRIGGER IF NOT EXISTS s_ad AFTER DELETE ON sessions BEGIN
@@ -45,10 +45,36 @@ CREATE TRIGGER IF NOT EXISTS s_ad AFTER DELETE ON sessions BEGIN
 CREATE TRIGGER IF NOT EXISTS s_au AFTER UPDATE ON sessions BEGIN
   INSERT INTO sessions_fts(sessions_fts,rowid,title,summary,participants) VALUES ('delete',old.id,old.title,old.summary,old.participants);
   INSERT INTO sessions_fts(rowid,title,summary,participants) VALUES (new.id,new.title,new.summary,new.participants); END;
+CREATE TABLE IF NOT EXISTS chats(
+  id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, ts INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS chats_ts ON chats(ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS chats_fts USING fts5(text, content='chats', content_rowid='id', tokenize='porter unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS c_ai AFTER INSERT ON chats BEGIN
+  INSERT INTO chats_fts(rowid,text) VALUES (new.id,new.text); END;
+CREATE TRIGGER IF NOT EXISTS c_ad AFTER DELETE ON chats BEGIN
+  INSERT INTO chats_fts(chats_fts,rowid,text) VALUES ('delete',old.id,old.text); END;
 ";
 
 fn init(c: &Connection) -> rusqlite::Result<()> {
-    c.execute_batch(SCHEMA)
+    // FTS indexes created before the porter tokenizer are dropped and rebuilt from the content tables
+    let mut rebuild: Vec<&str> = vec![];
+    for t in ["sessions_fts", "chats_fts"] {
+        let sql: Option<String> = c.query_row("SELECT sql FROM sqlite_master WHERE name = ?1", params![t], |r| r.get(0)).ok();
+        if sql.map(|s| !s.contains("porter")).unwrap_or(false) {
+            c.execute_batch(&format!("DROP TABLE {t}"))?;
+            rebuild.push(t);
+        }
+    }
+    c.execute_batch(SCHEMA)?;
+    for t in rebuild {
+        c.execute_batch(&format!("INSERT INTO {t}({t}) VALUES('rebuild')"))?;
+    }
+    // chats.chat groups the rows of one saved chat (history view); 0 = saved before the column existed
+    let has: bool = c.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'chat'")?.exists([])?;
+    if !has {
+        c.execute_batch("ALTER TABLE chats ADD COLUMN chat INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
 }
 
 /// The single place a connection is opened (encryption hook).
@@ -82,6 +108,7 @@ fn now() -> u64 {
 /// Delete sessions older than `days`; mark crash orphans as ended. Returns deleted count.
 pub fn purge(c: &Connection, days: u32, now: u64) -> usize {
     let cutoff = now.saturating_sub(days as u64 * 86_400) as i64;
+    let _ = c.execute("DELETE FROM chats WHERE ts < ?1", params![cutoff]);
     c.execute("DELETE FROM sessions WHERE COALESCE(ended_at, updated_at) < ?1", params![cutoff]).unwrap_or(0)
 }
 fn fix_orphans(c: &Connection) {
@@ -174,6 +201,7 @@ pub fn parse_range(q: &str, now: u64, off: i64) -> Option<(u64, u64)> {
 const PAST_PHRASES: &[&str] = &[
     "last time", "previous call", "previous meeting", "previous session", "last call", "last meeting", "last session", "did we", "did i", "have we",
     "had we", "we discussed", "we decided", "remember when", "committed", "what did",
+    "did you", "you told", "you said", "you tell", "we talked", "i asked", "i told you",
 ];
 const LATEST_PHRASES: &[&str] = &["last time", "previous call", "previous meeting", "previous session", "last call", "last meeting"];
 
@@ -193,7 +221,7 @@ pub fn is_past_query(q: &str, off: i64, names: &[String]) -> bool {
     parse_range(q, 1_800_000_000, off).is_some() || PAST_PHRASES.iter().any(|p| lq.contains(p)) || name_in_question(q, names)
 }
 
-const STOP: &[&str] = &[
+const STOP: [&str; 62] = [
     "the", "and", "for", "what", "who", "when", "where", "why", "how", "did", "does", "was", "were", "are", "have", "has", "had", "with", "about", "that", "this",
     "from", "say", "said", "tell", "you", "your", "our", "his", "her", "their", "can", "could", "would", "should", "last", "previous", "time", "week", "earlier",
     "today", "yesterday", "morning", "afternoon", "ago", "days", "day", "call", "meeting", "session", "remember", "mean", "any", "there", "them", "they", "him",
@@ -315,10 +343,57 @@ pub fn recall(question: &str, glossary: &str) -> Option<String> {
     let lq = question.to_lowercase();
     let latest = LATEST_PHRASES.iter().any(|p| lq.contains(p));
     let exclude = TR.lock().active.as_ref().map(|a| a.id);
-    let hits = search(&c, &keywords(question), parse_range(question, now(), off), latest, exclude);
-    let out = format_hits(&hits, off);
+    let kw = keywords(question);
+    let range = parse_range(question, now(), off);
+    let hits = search(&c, &kw, range, latest, exclude);
+    let chats = search_chats(&c, &kw, range, off);
+    let out = match (format_hits(&hits, off), chats) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
+    };
     crate::diag::event("memory", json!({"action": "recall", "sessions": hits.len(), "ms": t0.elapsed().as_millis()}));
     out
+}
+
+const CHAT_RECALL_CHARS: usize = 3_000;
+const CHAT_EACH: usize = 600;
+
+/// Earlier chat Q&A (text only) matching the keywords (and the time range if the question names one).
+/// Each matching row is shown with its partner turn (question <-> answer).
+pub fn search_chats(c: &Connection, kw: &[String], range: Option<(u64, u64)>, off: i64) -> Option<String> {
+    if kw.is_empty() {
+        return None;
+    }
+    let (lo, hi) = range.map(|(a, b)| (a as i64, b as i64)).unwrap_or((0, i64::MAX));
+    let mut ids: Vec<i64> = vec![];
+    let sql = "SELECT ch.id, ch.role FROM chats_fts JOIN chats ch ON ch.id = chats_fts.rowid WHERE chats_fts MATCH ?1 AND ch.ts >= ?2 AND ch.ts < ?3 ORDER BY bm25(chats_fts) LIMIT 4";
+    if let Ok(mut st) = c.prepare(sql) {
+        if let Ok(rows) = st.query_map(params![fts_query(kw), lo, hi], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for (id, role) in rows.flatten() {
+                for x in if role == "user" { [id, id + 1] } else { [id - 1, id] } {
+                    if !ids.contains(&x) {
+                        ids.push(x);
+                    }
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    ids.sort();
+    let mut out = String::from("[Memory: earlier chat with the assistant, retrieved for this question; times are local]\n");
+    for id in ids {
+        let row = c.query_row("SELECT ts, role, text FROM chats WHERE id = ?1", params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)));
+        if let Ok((ts, role, text)) = row {
+            if out.chars().count() > CHAT_RECALL_CHARS {
+                break;
+            }
+            let t: String = text.chars().take(CHAT_EACH).collect();
+            out += &format!("[{}] {}: {}\n", local_label(ts, None, off), if role == "user" { "User" } else { "Assistant" }, t);
+        }
+    }
+    Some(out.trim_end().to_string())
 }
 
 // ---------------------------------------------------------------- summarising
@@ -331,17 +406,19 @@ pub struct Input {
     pub lines: String,
     pub user: String,
     pub meeting: bool,
+    /// The user's questions and Adsum's answers during the session (text only).
+    pub chat: String,
 }
 
 const SYSTEM: &str = "You write the permanent memory record of a work session from a speech-recognition transcript (it may misspell names) and a running summary. \
-Output exactly: first line `TITLE: <at most 8 words>`, second line `WHO: <comma-separated people who took part, using names where known>`, then terse bullet points under these headings, \
+Output exactly: first line `TITLE: <at most 8 words>`, second line `WHO: <comma-separated people who took part, using names where known>`, third line `KEYWORDS: <8 to 15 topic words people might later search for, including obvious synonyms and related words, for example budget, cost, spend, pricing>`, then terse bullet points under these headings, \
 leaving out any heading with nothing under it: Key points, Decisions, Action items (owner - task - due date if said), Numbers (figures, dates, amounts), Open questions. \
 Keep who said or committed to what. Drop filler and small talk. Under 500 words. Do not invent anything.";
 
 fn prompt(i: &Input) -> String {
     let off = crate::condense::utc_offset_secs();
     format!(
-        "Session: {} (local, {}){}\nSpeaker labels seen: {}. The user is{} (label Me).\n\nRunning summary so far:\n{}\n\nRemaining transcript lines:\n{}",
+        "Session: {} (local, {}){}\nSpeaker labels seen: {}. The user is{} (label Me).\n\nRunning summary so far:\n{}\n\nRemaining transcript lines:\n{}\n\nChat between the user and the assistant during this session (questions asked and answers given; also record what was asked and answered):\n{}",
         local_label(i.started as i64, Some(i.ended as i64), off),
         crate::condense::offset_label(),
         if i.meeting { ", a Teams meeting" } else { "" },
@@ -349,6 +426,7 @@ fn prompt(i: &Input) -> String {
         if i.user.is_empty() { " the speaker".to_string() } else { format!(" {}", i.user) },
         if i.running_summary.trim().is_empty() { "(none)" } else { i.running_summary.trim() },
         if i.lines.trim().is_empty() { "(none)" } else { i.lines.trim() },
+        if i.chat.trim().is_empty() { "(none)" } else { i.chat.trim() },
     )
 }
 
@@ -406,7 +484,7 @@ fn haiku(user: &str, budget: f64, timeout_s: u64) -> Result<String, String> {
 /// Summarise `i` and write it into session `id` (ended or snapshot). On summariser failure the running
 /// summary is stored as-is. Returns false when there was nothing worth storing (row removed if `final_`).
 pub fn store(c: &Connection, id: i64, i: &Input, final_: bool, summarise: &dyn Fn(&str) -> Result<String, String>) -> bool {
-    let empty = i.running_summary.trim().is_empty() && i.lines.trim().is_empty();
+    let empty = i.running_summary.trim().is_empty() && i.lines.trim().is_empty() && i.chat.trim().is_empty();
     let off = crate::condense::utc_offset_secs();
     let mut people: BTreeSet<String> = i.participants.iter().cloned().collect();
     let (mut title, mut body) = (String::new(), String::new());
@@ -445,7 +523,6 @@ pub fn store(c: &Connection, id: i64, i: &Input, final_: bool, summarise: &dyn F
 
 // ---------------------------------------------------------------- live session tracking
 
-#[derive(Clone)]
 struct Active {
     id: i64,
     started: u64,
@@ -524,6 +601,35 @@ fn gather(st: &Arc<AppState>, a: &Active, ended: u64) -> Input {
         lines: crate::condense::render_lines(&rl),
         user: st.settings.lock().user_name.clone(),
         meeting: a.meeting,
+        chat: crate::thread::render_qa(&crate::thread::qa(st)),
+    }
+}
+
+/// Store a chat's Q&A (text only) under `session_id` (0 = no live session).
+pub fn save_chat_rows(c: &Connection, session_id: i64, qa: &[(u64, String, String)]) {
+    for (ts_ms, role, text) in qa {
+        let chat = qa.first().map(|q| q.0 as i64).unwrap_or(0); // first turn's ms timestamp: one id per saved chat
+        let _ = c.execute("INSERT INTO chats(session_id, ts, role, text, chat) VALUES (?1, ?2, ?3, ?4, ?5)", params![session_id, (*ts_ms / 1000) as i64, role, text, chat]);
+    }
+}
+
+/// Save the current thread's Q&A to memory.db (when memory is on). Returns whether anything was stored.
+pub fn save_chat(st: &Arc<AppState>) -> bool {
+    if !enabled(st).0 {
+        return false;
+    }
+    let qa = crate::thread::qa(st);
+    if qa.is_empty() {
+        return false;
+    }
+    let sid = TR.lock().active.as_ref().map(|a| a.id).unwrap_or(0);
+    match open() {
+        Ok(c) => {
+            save_chat_rows(&c, sid, &qa);
+            crate::diag::event("memory", json!({"action": "chat_saved", "turns": qa.len(), "sessions": count(&c), "ms": 0}));
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -536,10 +642,15 @@ fn summariser(st: &Arc<AppState>, timeout_s: u64) -> impl Fn(&str) -> Result<Str
 pub fn end_session(st: &Arc<AppState>, timeout_s: u64) {
     let Some(a) = TR.lock().active.take() else { return };
     let t0 = Instant::now();
-    let input = gather(st, &a, now());
+    let input = gather(st, &a, now()); // includes the chat Q&A in the summary prompt
+    let qa = crate::thread::qa(st);
+    crate::thread::clear(st); // the chat ends with the session (its Q&A is stored below)
     let stored = match open() {
         Ok(c) => {
             let ok = store(&c, a.id, &input, true, &summariser(st, timeout_s));
+            if enabled(st).0 {
+                save_chat_rows(&c, a.id, &qa);
+            }
             crate::diag::event("memory", json!({"action": if ok { "session_end" } else { "session_empty" }, "sessions": count(&c), "ms": t0.elapsed().as_millis()}));
             ok
         }
@@ -555,13 +666,13 @@ pub fn end_session(st: &Arc<AppState>, timeout_s: u64) {
 }
 
 fn snapshot(st: &Arc<AppState>) {
-    let a = {
+    let (id, input) = {
         let mut tr = TR.lock();
         let Some(a) = tr.active.as_mut() else { return };
         a.last_snap = Instant::now();
-        a.clone()
-    }; // TR is released before gather (lock order: transcript, then TR)
-    let (id, input) = (a.id, gather(st, &a, now()));
+        let a = tr.active.as_ref().unwrap();
+        (a.id, gather(st, a, now()))
+    };
     let t0 = Instant::now();
     if let Ok(c) = open() {
         let ok = store(&c, id, &input, false, &summariser(st, 30));
@@ -655,6 +766,7 @@ pub fn memory_info() -> serde_json::Value {
 pub fn memory_delete(id: i64) -> Result<(), String> {
     let c = open_existing().ok_or("no memory yet")?;
     c.execute("DELETE FROM sessions WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+    let _ = c.execute("DELETE FROM chats WHERE session_id = ?1", params![id]);
     crate::diag::event("memory", json!({"action": "delete_one", "sessions": count(&c), "ms": 0}));
     Ok(())
 }
@@ -821,7 +933,42 @@ mod tests {
     }
 
     fn input(running: &str, lines: &str) -> Input {
-        Input { started: utc_of(2026, 12, 17, 14, 0, 0), ended: utc_of(2026, 12, 17, 14, 45, 0), participants: vec!["Priya".into()], running_summary: running.into(), lines: lines.into(), user: "Ankit".into(), meeting: true }
+        Input { started: utc_of(2026, 12, 17, 14, 0, 0), ended: utc_of(2026, 12, 17, 14, 45, 0), participants: vec!["Priya".into()], running_summary: running.into(), lines: lines.into(), user: "Ankit".into(), meeting: true, chat: String::new() }
+    }
+
+    #[test]
+    fn chats_stored_searched_purged_and_fed_to_summary() {
+        let c = mem();
+        let t = utc_of(2026, 12, 20, 10, 0, 0);
+        let day = utc_of(2026, 12, 19, 15, 0, 0);
+        save_chat_rows(&c, 7, &[
+            (day * 1000, "user".into(), "what is the penguin migration deadline".into()),
+            (day * 1000 + 5, "assistant".into(), "The penguin migration is due Friday.".into()),
+        ]);
+        save_chat_rows(&c, 0, &[((t - 100 * 86_400) * 1000, "user".into(), "ancient penguin question".into())]);
+        // found by keyword, with the answer paired in
+        let out = search_chats(&c, &keywords("what did you tell me about penguin"), None, 0).unwrap();
+        assert!(out.contains("User: what is the penguin migration deadline") && out.contains("Assistant: The penguin migration is due Friday"));
+        // time range: yesterday finds it, a different day does not
+        let y = parse_range("what did you tell me about penguin yesterday", t, 0);
+        assert!(search_chats(&c, &keywords("penguin yesterday"), y, 0).is_some());
+        assert!(search_chats(&c, &keywords("penguin"), Some((t, t + 100)), 0).is_none());
+        // past-question detection for chat recall
+        assert!(is_past_query("what did you tell me about penguin", 0, &[]));
+        // retention follows memory_days
+        purge(&c, 90, t);
+        assert_eq!(c.query_row::<i64, _, _>("SELECT COUNT(*) FROM chats", [], |r| r.get(0)).unwrap(), 2);
+        assert!(search_chats(&c, &keywords("ancient"), None, 0).is_none());
+        // the chat is part of the summary prompt and keeps an otherwise empty session alive
+        let mut i = input("", "");
+        i.chat = "User: what is the deadline\nAssistant: Friday".into();
+        assert!(prompt(&i).contains("User: what is the deadline"));
+        let id = c.execute("INSERT INTO sessions(started_at, updated_at) VALUES (1, 1)", []).map(|_| c.last_insert_rowid()).unwrap();
+        let stub = |p: &str| -> Result<String, String> {
+            assert!(p.contains("Friday"));
+            Ok("TITLE: Deadline\n- asked about deadline, answered Friday".into())
+        };
+        assert!(store(&c, id, &i, true, &stub));
     }
 
     #[test]
@@ -887,5 +1034,324 @@ mod tests {
         assert_eq!(count(&c), 1);
         drop(c);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------- model-driven recall (index + search_memory tool)
+
+const INDEX_DAYS: u64 = 14;
+const INDEX_CHARS: usize = 1_600; // ~400 tokens
+const TOOL_CHARS: usize = 12_000; // ~3,000 tokens
+
+static INDEX_CACHE: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+pub fn has_data() -> bool {
+    open_existing()
+        .map(|c| count(&c) > 0 || c.query_row("SELECT COUNT(*) FROM chats", [], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0)
+        .unwrap_or(false)
+}
+
+/// Pure formatting of the index block (deterministic: same rows -> identical text). Rows are (started, title, participants), oldest first.
+pub fn format_index(rows: &[(i64, String, String)], off: i64) -> String {
+    let head = "Memory: you can look up earlier sessions and chats with the search_memory tool. Recent sessions (last 14 days, local dates) are listed below; use search_memory whenever the question depends on an earlier session or chat that is not in the current context (references like \"as discussed\", \"the pricing thing\", \"where we left off\", or older topics), and do not guess about them.\n";
+    let mut lines: Vec<String> = vec![];
+    for (started, title, people) in rows {
+        let (y, m, d) = civil_from_days((started + off).div_euclid(86_400));
+        let t: String = title.chars().take(70).collect();
+        let p: Vec<&str> = people.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).take(3).collect();
+        let mut l = format!("- {y:04}-{m:02}-{d:02}: {}", if t.is_empty() { "(untitled)" } else { &t });
+        if !p.is_empty() {
+            l += &format!(" ({})", p.join(", "));
+        }
+        lines.push(l);
+    }
+    // keep the newest lines that fit
+    let mut used = head.chars().count();
+    let mut keep = 0;
+    for l in lines.iter().rev() {
+        used += l.chars().count() + 1;
+        if used > INDEX_CHARS {
+            break;
+        }
+        keep += 1;
+    }
+    let body = if lines.is_empty() { "(no sessions in the last 14 days)".to_string() } else { lines[lines.len() - keep..].join("\n") };
+    format!("{head}{body}")
+}
+
+/// Index text for the cacheable system block; rebuilt only when a session was added or removed.
+pub fn index_text(c: &Connection, now: u64, off: i64) -> String {
+    let cutoff = now.saturating_sub(INDEX_DAYS * 86_400) as i64;
+    let key: String = c
+        .query_row(
+            "SELECT COUNT(*) || ':' || COALESCE(MAX(id),0) || ':' || COALESCE(SUM(id),0) FROM sessions WHERE ended_at IS NOT NULL AND summary != '' AND ended_at >= ?1",
+            params![cutoff],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    if let Some((k, t)) = INDEX_CACHE.lock().as_ref() {
+        if *k == key {
+            return t.clone();
+        }
+    }
+    let mut rows: Vec<(i64, String, String)> = vec![];
+    if let Ok(mut st) = c.prepare("SELECT started_at, title, participants FROM sessions WHERE ended_at IS NOT NULL AND summary != '' AND ended_at >= ?1 ORDER BY started_at, id") {
+        if let Ok(it) = st.query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
+            rows = it.flatten().collect();
+        }
+    }
+    let t = format_index(&rows, off);
+    *INDEX_CACHE.lock() = Some((key, t.clone()));
+    t
+}
+
+/// The block for the request's system prompt, or None when there is nothing to search.
+pub fn index_block() -> Option<String> {
+    let c = open_existing()?;
+    Some(index_text(&c, now(), crate::condense::utc_offset_secs()))
+}
+
+/// Cheap pre-fetch: only with strong signals (an explicit date word AND a known name); otherwise the model uses the tool.
+pub fn prefetch(question: &str, glossary: &str) -> Option<String> {
+    let c = open_existing()?;
+    let off = crate::condense::utc_offset_secs();
+    parse_range(question, now(), off)?;
+    let mut names = glossary_names(glossary);
+    if let Ok(mut st) = c.prepare("SELECT DISTINCT participants FROM sessions WHERE participants != '' ORDER BY started_at DESC LIMIT 200") {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+            for p in rows.flatten() {
+                names.extend(p.split(',').map(|s| s.trim().to_string()).filter(|s| s.len() >= 3));
+            }
+        }
+    }
+    if !name_in_question(question, &names) {
+        return None;
+    }
+    drop(c);
+    recall(question, glossary)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ToolArgs {
+    pub query: String,
+    /// Model-supplied search terms (synonyms and related words), 1-8; OR-ed with prefix matching.
+    pub terms: Vec<String>,
+    pub from: Option<u64>,
+    pub to: Option<u64>,
+    pub kind: String,
+}
+
+fn parse_date(s: &str, off: i64) -> Result<u64, String> {
+    let p: Vec<&str> = s.split('-').collect();
+    let n: Vec<i64> = p.iter().filter_map(|x| x.parse().ok()).collect();
+    if p.len() != 3 || n.len() != 3 || p[0].len() != 4 || !(1..=12).contains(&n[1]) || !(1..=31).contains(&n[2]) {
+        return Err(format!("invalid date '{s}', expected YYYY-MM-DD"));
+    }
+    Ok((days_from_civil(n[0], n[1], n[2]) * 86_400 - off).max(0) as u64)
+}
+
+/// Validate the tool input against the schema {query: string, from?: date, to?: date, kind?: sessions|chats|both}.
+pub fn parse_tool_args(v: &serde_json::Value, off: i64) -> Result<ToolArgs, String> {
+    let o = v.as_object().ok_or("input must be a JSON object")?;
+    let query = o.get("query").and_then(|q| q.as_str()).map(|q| q.trim().to_string()).unwrap_or_default();
+    let mut terms: Vec<String> = vec![];
+    match o.get("terms") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(a)) => {
+            for t in a.iter().take(8) {
+                let t = t.as_str().ok_or("'terms' must be an array of strings")?;
+                let t: String = t.replace('"', " ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+                if t.chars().count() >= 2 && !terms.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                    terms.push(t);
+                }
+            }
+        }
+        Some(_) => return Err("'terms' must be an array of strings".into()),
+    }
+    if query.is_empty() && terms.is_empty() {
+        return Err("provide 'terms' (1-8 search words including synonyms) or a 'query'; retry with one of them".into());
+    }
+    let date = |k: &str| -> Result<Option<u64>, String> {
+        match o.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(x) => parse_date(x.as_str().ok_or(format!("'{k}' must be a string YYYY-MM-DD"))?, off).map(Some),
+        }
+    };
+    let (from, to) = (date("from")?, date("to")?);
+    let kind = match o.get("kind").and_then(|k| k.as_str()) {
+        None => "both".to_string(),
+        Some(k @ ("sessions" | "chats" | "both")) => k.to_string(),
+        Some(k) => return Err(format!("invalid kind '{k}', expected sessions, chats or both")),
+    };
+    Ok(ToolArgs { query, terms, from, to, kind })
+}
+
+/// Run the search_memory tool on a connection (testable core). `to` includes that whole day.
+pub fn tool_search_in(c: &Connection, a: &ToolArgs, off: i64, exclude: Option<i64>) -> String {
+    let range = match (a.from, a.to) {
+        (None, None) => None,
+        (f, t) => Some((f.unwrap_or(0), t.map(|t| t + 86_400).unwrap_or(u64::MAX / 2))),
+    };
+    // the model's terms (with synonyms) first, then keywords of the free-text query; OR-ed, prefix-matched, bm25-ranked
+    let mut kw: Vec<String> = a.terms.iter().map(|t| t.to_lowercase()).collect();
+    let mut extra = keywords(&a.query);
+    if extra.is_empty() {
+        extra = words(&a.query).into_iter().filter(|w| w.chars().count() >= 3).collect();
+    }
+    for k in extra {
+        if !kw.contains(&k) {
+            kw.push(k);
+        }
+    }
+    kw.truncate(16);
+    let mut parts: Vec<String> = vec![];
+    if a.kind != "chats" {
+        if let Some(s) = format_hits(&search(c, &kw, range, false, exclude), off) {
+            parts.push(s);
+        }
+    }
+    if a.kind != "sessions" {
+        if let Some(s) = search_chats(c, &kw, range, off) {
+            parts.push(s);
+        }
+    }
+    if parts.is_empty() {
+        return "No matching memory found. Try different keywords or a wider date range.".into();
+    }
+    let out = parts.join("\n\n");
+    if out.chars().count() > TOOL_CHARS { out.chars().take(TOOL_CHARS).collect() } else { out }
+}
+
+pub fn tool_search(input: &serde_json::Value) -> Result<String, String> {
+    let t0 = Instant::now();
+    let off = crate::condense::utc_offset_secs();
+    let a = parse_tool_args(input, off)?;
+    let Some(c) = open_existing() else { return Ok("No memory stored yet.".into()) };
+    let exclude = TR.lock().active.as_ref().map(|x| x.id);
+    let out = tool_search_in(&c, &a, off, exclude);
+    crate::diag::event("memory", json!({"action": "tool_search", "kind": a.kind, "chars": out.chars().count(), "ms": t0.elapsed().as_millis()}));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod recall_tool_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn db(tag: &str) -> Connection {
+        let p = std::env::temp_dir().join(format!("adsum-recall-{tag}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        open_at(&p).unwrap()
+    }
+    fn add(c: &Connection, start: i64, title: &str, people: &str, summary: &str) {
+        c.execute("INSERT INTO sessions(started_at, ended_at, updated_at, title, participants, summary) VALUES (?1, ?2, ?2, ?3, ?4, ?5)", params![start, start + 600, title, people, summary]).unwrap();
+    }
+
+    #[test]
+    fn index_is_stable_and_bounded() {
+        let c = db("index");
+        *INDEX_CACHE.lock() = None;
+        let now = 1_800_000_000u64;
+        for i in 0..60 {
+            add(&c, now as i64 - 3600 * (i + 1), &format!("Session {i} about a fairly long pricing and roadmap topic"), "Priya, Dan, Lee, Mo", "s");
+        }
+        add(&c, now as i64 - 40 * 86_400, "Old one", "", "s");
+        let a = index_text(&c, now, 0);
+        let b = index_text(&c, now, 0);
+        assert_eq!(a, b);
+        assert!(a.chars().count() <= INDEX_CHARS + 20, "{}", a.chars().count());
+        assert!(!a.contains("Old one") && !a.contains("Mo)"));
+        assert!(a.contains("Session 0 ") && a.contains("(Priya, Dan, Lee)"));
+        *INDEX_CACHE.lock() = None;
+        assert_eq!(a, index_text(&c, now, 0)); // rebuilt from scratch: byte-identical
+        add(&c, now as i64 - 10, "Brand new", "", "s");
+        assert!(index_text(&c, now, 0).contains("Brand new"));
+    }
+
+    #[test]
+    fn tool_args_validation() {
+        let ok = parse_tool_args(&json!({"query":"pricing","from":"2026-12-01","kind":"chats"}), 0).unwrap();
+        assert_eq!((ok.query.as_str(), ok.kind.as_str(), ok.from.is_some(), ok.to), ("pricing", "chats", true, None));
+        assert_eq!(parse_tool_args(&json!({"query":"x"}), 0).unwrap().kind, "both");
+        assert!(parse_tool_args(&json!({}), 0).is_err());
+        assert!(parse_tool_args(&json!({"query":"  "}), 0).is_err());
+        assert!(parse_tool_args(&json!({"query":"x","kind":"all"}), 0).is_err());
+        assert!(parse_tool_args(&json!({"query":"x","from":"12/01/2026"}), 0).is_err());
+        assert!(parse_tool_args(&json!("x"), 0).is_err());
+    }
+
+    #[test]
+    fn tool_search_finds_and_filters() {
+        let c = db("search");
+        let d = |day: i64| days_from_civil(2026, 12, day) * 86_400 + 36_000;
+        add(&c, d(10), "Pricing review", "Priya", "Agreed the enterprise pricing tiers and discount policy.");
+        add(&c, d(18), "Standup", "Dan", "Talked about the release schedule.");
+        let a = parse_tool_args(&json!({"query":"pricing tiers","kind":"sessions"}), 0).unwrap();
+        let r = tool_search_in(&c, &a, 0, None);
+        assert!(r.contains("Pricing review") && !r.contains("Standup"));
+        let a = parse_tool_args(&json!({"query":"pricing","from":"2026-12-15","to":"2026-12-19"}), 0).unwrap();
+        assert!(!tool_search_in(&c, &a, 0, None).contains("Pricing review"));
+        let a = parse_tool_args(&json!({"query":"zzzz"}), 0).unwrap();
+        assert!(tool_search_in(&c, &a, 0, None).starts_with("No matching"));
+    }
+
+    #[test]
+    fn porter_stemming_matches_word_forms() {
+        let c = db("porter");
+        add(&c, 1_800_000_000, "Costing review", "Priya", "We discussed costs and the costing model.");
+        for q in ["cost", "costs", "costing"] {
+            let a = parse_tool_args(&json!({"terms":[q]}), 0).unwrap();
+            assert!(tool_search_in(&c, &a, 0, None).contains("Costing review"), "{q}");
+        }
+        // chats too: "budgets" matches "budgeting"
+        save_chat_rows(&c, 0, &[(1_800_000_000_000, "user".into(), "how is the budgeting going".into())]);
+        let a = parse_tool_args(&json!({"terms":["budgets"],"kind":"chats"}), 0).unwrap();
+        assert!(tool_search_in(&c, &a, 0, None).contains("budgeting"));
+    }
+
+    #[test]
+    fn or_of_terms_ranks_more_matches_first_and_finds_synonyms() {
+        let c = db("orrank");
+        add(&c, 1_800_000_000, "Alpha", "", "Reviewed the budget and the cost of the pricing tiers. KEYWORDS: budget, cost, spend, pricing");
+        add(&c, 1_800_100_000, "Beta", "", "Only a lunch plan was discussed.");
+        add(&c, 1_800_200_000, "Gamma", "", "The spend was mentioned briefly.");
+        // the user said "costs", the summary only says "spend": the model's synonym terms bridge it
+        let a = parse_tool_args(&json!({"terms":["costs","budget","spend","pricing"],"kind":"sessions"}), 0).unwrap();
+        assert_eq!(a.terms.len(), 4);
+        let r = tool_search_in(&c, &a, 0, None);
+        assert!(r.contains("Gamma") && r.contains("Alpha") && !r.contains("Beta"));
+        // sessions are listed oldest first for display, so check the ranking through search() order
+        let kw: Vec<String> = a.terms.clone();
+        let q = fts_query(&kw);
+        assert!(q.contains(" OR ") && q.contains("\"spend\"*"));
+        let first: String = c
+            .query_row("SELECT s.title FROM sessions_fts JOIN sessions s ON s.id = sessions_fts.rowid WHERE sessions_fts MATCH ?1 ORDER BY bm25(sessions_fts) LIMIT 1", params![q], |r| r.get(0))
+            .unwrap();
+        assert_eq!(first, "Alpha");
+    }
+
+    #[test]
+    fn terms_validation() {
+        assert!(parse_tool_args(&json!({"terms":[]}), 0).is_err());
+        assert!(parse_tool_args(&json!({"terms":"cost"}), 0).is_err());
+        let a = parse_tool_args(&json!({"terms":["cost","Cost","\"x\"y","a"]}), 0).unwrap();
+        assert_eq!(a.terms, vec!["cost", "x y"]);
+        assert!(parse_tool_args(&json!({"query":"pricing"}), 0).is_ok());
+    }
+
+    #[test]
+    fn old_fts_tables_are_migrated_to_porter() {
+        let p = std::env::temp_dir().join(format!("adsum-recall-migrate-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(&SCHEMA.replace("porter unicode61", "unicode61")).unwrap();
+            c.execute("INSERT INTO sessions(started_at, ended_at, updated_at, title, summary) VALUES (1, 2, 2, 'T', 'discussing costs')", []).unwrap();
+        }
+        let c = open_at(&p).unwrap();
+        let sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE name='sessions_fts'", [], |r| r.get(0)).unwrap();
+        assert!(sql.contains("porter"));
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM sessions_fts WHERE sessions_fts MATCH 'cost'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
     }
 }

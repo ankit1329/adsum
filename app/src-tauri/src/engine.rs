@@ -87,7 +87,7 @@ fn load_into_slot(app: &App, st: &Arc<AppState>, path: std::path::PathBuf, tier:
         e.switching = true;
     }
     let t = Instant::now();
-    let r = stt::load(&path);
+    let r = stt::load_managed(&path);
     let secs = t.elapsed().as_secs_f32();
     match r {
         Ok(s) => {
@@ -254,7 +254,7 @@ fn rms(s: &[f32]) -> f32 {
 /// Run the parakeet model in `parakeet_dir` over each (who, audio) window. Returns texts and (load s, decode s). The model is dropped on return.
 pub(crate) fn recheck_core(parakeet_dir: &std::path::Path, windows: &[(&'static str, Vec<f32>)]) -> Result<(Vec<(&'static str, String)>, f32, f32), String> {
     let t0 = Instant::now();
-    let m = stt::load(parakeet_dir)?;
+    let m = stt::load_managed(parakeet_dir)?;
     let load = t0.elapsed().as_secs_f32();
     let t1 = Instant::now();
     let out = windows.iter().map(|(w, a)| (*w, m.transcribe(a))).filter(|(_, t)| !t.is_empty()).collect();

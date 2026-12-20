@@ -1,13 +1,6 @@
-//! Files sense: dropped paths -> text (capped) or name/type/size metadata.
+//! Files sense: dropped paths -> an excerpt (never a whole big file) or name/type/size metadata; images -> shrunk JPEG.
 use serde::Serialize;
-use std::io::Read;
 use std::path::Path;
-
-const CAP: usize = 50 * 1024;
-const TEXT_EXT: &[&str] = &[
-    "txt", "md", "json", "csv", "tsv", "log", "xml", "yaml", "yml", "toml", "ini", "rs", "ts", "tsx", "js", "jsx", "py", "java",
-    "cs", "go", "c", "h", "cpp", "hpp", "html", "css", "sql", "sh", "ps1", "bat", "cfg", "env", "rst", "tex",
-];
 
 #[derive(Serialize, Clone)]
 pub struct FileItem {
@@ -17,6 +10,20 @@ pub struct FileItem {
     pub size: u64,
     pub text: Option<String>,
     pub truncated: bool,
+    /// images: shrunk JPEG (long edge <= 1280) for the model; not serialised to the UI
+    #[serde(skip)]
+    pub jpeg: Option<Vec<u8>>,
+}
+
+/// Excerpt for `question` (a follow-up like "show sheet 2" or "the pricing section" re-targets it).
+pub fn excerpt_for(path: &str, question: &str, budget: usize) -> Result<String, String> {
+    let p = Path::new(path);
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext == "env" {
+        let t = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+        return Ok(crate::winfile::excerpt(&t, question, budget, None, true, None, "env file"));
+    }
+    crate::winfile::read_for_model(p, None, question, budget).map(|r| r.0)
 }
 
 pub fn read(path: &str) -> FileItem {
@@ -24,17 +31,22 @@ pub fn read(path: &str) -> FileItem {
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    let mut item = FileItem { name, path: path.into(), kind: if ext.is_empty() { "file".into() } else { ext.clone() }, size, text: None, truncated: false };
-    if TEXT_EXT.contains(&ext.as_str()) {
-        if let Ok(f) = std::fs::File::open(p) {
-            let mut buf = Vec::new();
-            let _ = f.take(CAP as u64 + 1).read_to_end(&mut buf);
-            item.truncated = buf.len() > CAP;
-            buf.truncate(CAP);
-            item.text = Some(String::from_utf8_lossy(&buf).into_owned());
+    let mut item = FileItem { name, path: path.into(), kind: if ext.is_empty() { "file".into() } else { ext.clone() }, size, text: None, truncated: false, jpeg: None };
+    if crate::winfile::is_image_ext(&ext) {
+        if let Ok((j, _)) = crate::winfile::image_jpeg(p) {
+            item.jpeg = Some(j);
+        }
+    } else {
+        match excerpt_for(path, "", crate::winfile::FILE_BUDGET) {
+            Ok(t) => {
+                item.truncated = t.starts_with("[EXCERPT");
+                item.text = Some(t);
+            }
+            Err(e) if e.contains("not supported") || e.contains("no text") => item.text = Some(format!("({e})")),
+            Err(_) => {}
         }
     }
-    crate::diag::event("file", serde_json::json!({"ftype": item.kind, "size": item.size, "truncated": item.truncated, "resolved": item.text.is_some()}));
+    crate::diag::event("file", serde_json::json!({"ftype": item.kind, "size": item.size, "truncated": item.truncated, "resolved": item.text.is_some() || item.jpeg.is_some()}));
     if crate::diag::dev_on() {
         crate::diag::dev_json("file-text", &serde_json::json!({"name": item.name, "text": item.text}));
     }

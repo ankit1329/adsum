@@ -84,10 +84,28 @@ pub struct Settings {
     pub memory: bool,
     /// sessions older than this many days are deleted
     pub memory_days: u32,
+    /// hotkey overrides by action id (see panel::TABLE); missing = default
+    pub hotkeys: std::collections::BTreeMap<String, String>,
+    /// panel size (physical px) and position relative to the orb, remembered between opens
+    pub panel_set: bool,
+    pub panel_w: u32,
+    pub panel_h: u32,
+    pub panel_dx: i32,
+    pub panel_dy: i32,
+    /// orb opacity at rest, percent 50..100 (eases to 100 on hover, drag and busy)
+    pub orb_opacity: u32,
+    /// live caption ticker beside the orb while audio is on (surface closed)
+    pub captions: bool,
+    /// the surface was dragged away from the orb: use `surface_pos` (per monitor) instead of following the orb
+    pub surface_free: bool,
+    /// monitor device name -> (x from the work area's left, anchor y from its top, grows up: anchor is the bottom edge)
+    pub surface_pos: std::collections::BTreeMap<String, (i32, i32, bool)>,
+    /// orb position (physical px, top-left), remembered between runs
+    pub orb_pos: Option<(i32, i32)>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint".into(), hint_audio: "hint".into(), memory: true, memory_days: 90 }
+        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint".into(), hint_audio: "hint".into(), memory: true, memory_days: 90, hotkeys: Default::default(), panel_set: false, panel_w: 0, panel_h: 0, panel_dx: 0, panel_dy: 0, orb_opacity: 90, captions: true, surface_free: false, surface_pos: Default::default(), orb_pos: None }
     }
 }
 impl Settings {

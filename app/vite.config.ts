@@ -7,7 +7,7 @@ export default defineConfig({
   build: {
     target: "chrome110",
     rollupOptions: {
-      input: { panel: resolve(__dirname, "panel.html") },
+      input: { panel: resolve(__dirname, "panel.html"), settings: resolve(__dirname, "settings.html") },
     },
   },
 });

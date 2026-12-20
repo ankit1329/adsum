@@ -1,75 +1,165 @@
 //! Native orb: a layered, per-pixel-alpha, topmost tool window. No webview.
+//! A pre-rendered 3D glass sphere (assets/orb3d) is composed at runtime with state overlays
+//! (audio arcs, screen arc, camera dot, hint badge, developer dot, busy arc, hover, paused).
+//! A timer runs only while something is animating; otherwise the orb costs zero CPU.
 //! Left click toggles the panel, dragging moves it, right click shows a small menu.
+use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
 use tauri::{AppHandle, Manager};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
+static T0: OnceLock<Instant> = OnceLock::new();
 static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
-static SIZE_PX: AtomicI32 = AtomicI32::new(64);
 static DOWN: AtomicBool = AtomicBool::new(false);
 static DRAGGED: AtomicBool = AtomicBool::new(false);
 static CUR: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 static ORG: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
-const WM_SET_STATE: u32 = WM_APP + 1;
-const WM_SET_HINT: u32 = WM_APP + 2;
-static HINT: AtomicBool = AtomicBool::new(false);
-static PULSE: AtomicBool = AtomicBool::new(false);
-static CUR_IMG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const WM_REFRESH: u32 = WM_APP + 1;
+const TIMER_ANIM: usize = 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
-macro_rules! png {
-    ($n:literal) => {
-        [
-            include_bytes!(concat!("../assets/adsum-orb-", $n, "-64.png")) as &[u8],
-            include_bytes!(concat!("../assets/adsum-orb-", $n, "-128.png")) as &[u8],
-        ]
-    };
+// state (set from any thread, read on the orb thread)
+static AUDIO: AtomicBool = AtomicBool::new(false);
+static SCREEN: AtomicBool = AtomicBool::new(false);
+static CAMERA: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
+static HINT: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static HOVER: AtomicBool = AtomicBool::new(false);
+static LEVEL: AtomicU32 = AtomicU32::new(0);
+static LEVEL_AT: AtomicU64 = AtomicU64::new(0);
+static TIMER_ON: AtomicBool = AtomicBool::new(false);
+static SUMMONED: AtomicBool = AtomicBool::new(false);
+static PRESSED: AtomicBool = AtomicBool::new(false);
+static CLICK_AT: AtomicU64 = AtomicU64::new(0);
+static HOVER_CB: OnceLock<fn(bool)> = OnceLock::new();
+
+static OPACITY: AtomicU32 = AtomicU32::new(0x3F666666); // 0.9
+
+/// Resting opacity of the orb, 0.3..1.0 (default 0.9). It eases to 1.0 while hovered, dragged or busy.
+pub fn set_opacity(v: f32) {
+    OPACITY.store(v.clamp(0.3, 1.0).to_bits(), Ordering::Relaxed);
+    refresh();
 }
-fn images(name: &str) -> [&'static [u8]; 2] {
-    match name {
-        "ears" => png!("ears"),
-        "eyes" => png!("eyes"),
-        "camera" => png!("camera"),
-        "full" => png!("full"),
-        _ => png!("idle"),
+
+fn op_target() -> f32 {
+    if HOVER.load(Ordering::Relaxed) || DOWN.load(Ordering::Relaxed) || BUSY.load(Ordering::Relaxed) {
+        1.0
+    } else {
+        f32::from_bits(OPACITY.load(Ordering::Relaxed))
     }
 }
-const NAMES: [&str; 5] = ["idle", "ears", "eyes", "camera", "full"];
+
+/// The conversation surface is open: the orb dims and settles back.
+pub fn set_summoned(on: bool) {
+    flag(&SUMMONED, on);
+}
+
+/// Pointer is over the orb.
+pub fn is_hovered() -> bool {
+    HOVER.load(Ordering::Relaxed)
+}
+
+/// Register a callback for hover enter/leave (runs on the orb thread: keep it tiny, e.g. emit an event).
+/// The app also emits the Tauri event "orb-hover" (bool payload) on every change.
+pub fn on_hover(cb: fn(bool)) {
+    let _ = HOVER_CB.set(cb);
+}
+
+fn hover_changed(on: bool) {
+    if let Some(cb) = HOVER_CB.get() {
+        cb(on);
+    }
+    if let Some(app) = APP.get() {
+        use tauri::Emitter;
+        let _ = app.emit("orb-hover", on);
+    }
+}
+
+// logical design size of the orb window and the pre-rendered scales (72 * 1, 1.5, 2, 3)
+const SIZES: [i32; 4] = [72, 108, 144, 216];
+static SPRITES: [&[u8]; 4] = [
+    include_bytes!("../assets/orb3d/orb-72.png"),
+    include_bytes!("../assets/orb3d/orb-108.png"),
+    include_bytes!("../assets/orb3d/orb-144.png"),
+    include_bytes!("../assets/orb3d/orb-216.png"),
+];
 
 fn hwnd() -> HWND {
     HWND(HWND_RAW.load(Ordering::Relaxed) as *mut c_void)
 }
 
-/// Change the orb image (thread-safe; posts to the orb thread).
-pub fn set(name: &str) {
-    let i = NAMES.iter().position(|n| *n == name).unwrap_or(0);
-    let h = HWND_RAW.load(Ordering::Relaxed);
-    if h != 0 {
+fn now_ms() -> u64 {
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn refresh() {
+    if HWND_RAW.load(Ordering::Relaxed) != 0 {
         unsafe {
-            let _ = PostMessageW(hwnd(), WM_SET_STATE, WPARAM(i), LPARAM(0));
+            let _ = PostMessageW(hwnd(), WM_REFRESH, WPARAM(0), LPARAM(0));
         }
     }
 }
 
-/// Show or hide the soft pulsing "hint" badge (a source is active while its sense is off).
+fn flag(a: &AtomicBool, on: bool) {
+    if a.swap(on, Ordering::Relaxed) != on {
+        refresh();
+    }
+}
+
+/// Legacy state name from the app: "idle", "ears" (audio), "eyes" (screen), "camera", "full" (audio + screen).
+/// Prefer `set_senses`, which can express every combination (including camera + audio).
+pub fn set(name: &str) {
+    let (a, s, c) = match name {
+        "ears" => (true, false, false),
+        "eyes" => (false, true, false),
+        "camera" => (false, false, true),
+        "full" => (true, true, false),
+        _ => (false, false, false),
+    };
+    set_senses(a, s, c);
+}
+
+/// Which senses are on: audio (mic or system), screen, camera.
+pub fn set_senses(audio: bool, screen: bool, camera: bool) {
+    let ch = (AUDIO.swap(audio, Ordering::Relaxed) != audio)
+        | (SCREEN.swap(screen, Ordering::Relaxed) != screen)
+        | (CAMERA.swap(camera, Ordering::Relaxed) != camera);
+    if ch {
+        refresh();
+    }
+}
+
+/// Soft amber "hint" badge (a source is active while its sense is off).
 pub fn set_hint(on: bool) {
-    if HINT.swap(on, Ordering::Relaxed) == on {
-        return;
-    }
-    let h = HWND_RAW.load(Ordering::Relaxed);
-    if h != 0 {
-        unsafe {
-            let _ = PostMessageW(hwnd(), WM_SET_HINT, WPARAM(on as usize), LPARAM(0));
-        }
-    }
+    flag(&HINT, on);
+}
+
+/// A slow rotating light arc around the rim while an ask is running.
+pub fn set_busy(on: bool) {
+    flag(&BUSY, on);
+}
+
+/// Everything paused: the orb is desaturated.
+pub fn set_paused(on: bool) {
+    flag(&PAUSED, on);
+}
+
+/// Audio level 0..1 (raw RMS-ish; boosted internally). Cheap: no message is posted,
+/// the running animation timer picks it up.
+pub fn set_level(v: f32) {
+    LEVEL.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    LEVEL_AT.store(now_ms(), Ordering::Relaxed);
 }
 
 /// Orb rectangle (left, top, right, bottom) in physical pixels.
@@ -88,13 +178,42 @@ pub fn screen_height() -> i32 {
 
 pub fn start(app: AppHandle, initial: &'static str) {
     let _ = APP.set(app);
+    set_opacity(crate::tiering::Settings::load().orb_opacity as f32 / 100.0);
+    let _ = T0.set(Instant::now());
+    set(initial);
+    // debug probe: ADSUM_ORB_DEMO=busy,audio,screen,camera,hint,paused forces those states
+    if let Ok(d) = std::env::var("ADSUM_ORB_DEMO") {
+        set_senses(d.contains("audio"), d.contains("screen"), d.contains("camera"));
+        BUSY.store(d.contains("busy"), Ordering::Relaxed);
+        HINT.store(d.contains("hint"), Ordering::Relaxed);
+        PAUSED.store(d.contains("paused"), Ordering::Relaxed);
+        if d.contains("audio") {
+            std::thread::spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let t = now_ms() as f32 / 1000.0;
+                set_level(((t * 3.0).sin() * 0.5 + 0.5) * 0.2);
+            });
+        }
+    }
     std::thread::Builder::new()
         .name("orb".into())
-        .spawn(move || unsafe { run(initial) })
+        .spawn(move || unsafe { run() })
         .ok();
 }
 
-unsafe fn run(initial: &str) {
+/// Index into SIZES for a DPI (nearest pre-rendered scale, ties go up).
+fn scale_index(dpi: u32) -> usize {
+    let s = dpi.max(96) as f32 / 96.0;
+    let mut best = 0;
+    for (i, sz) in SIZES.iter().enumerate() {
+        if (*sz as f32 / 72.0 - s).abs() <= (SIZES[best] as f32 / 72.0 - s).abs() {
+            best = i;
+        }
+    }
+    best
+}
+
+unsafe fn run() {
     let Ok(hinst) = GetModuleHandleW(None) else { return };
     let class = w!("AdsumOrb");
     let wc = WNDCLASSW {
@@ -105,10 +224,14 @@ unsafe fn run(initial: &str) {
         ..Default::default()
     };
     RegisterClassW(&wc);
-    let size = if GetDpiForSystem() >= 144 { 128 } else { 64 };
-    SIZE_PX.store(size, Ordering::Relaxed);
-    let x = GetSystemMetrics(SM_CXSCREEN) - size - 40;
-    let y = GetSystemMetrics(SM_CYSCREEN) - size - 120;
+    let size = SIZES[scale_index(GetDpiForSystem())];
+    let (mut x, mut y) = (GetSystemMetrics(SM_CXSCREEN) - size - 40, GetSystemMetrics(SM_CYSCREEN) - size - 120);
+    // remembered position, if it is still on a connected monitor
+    if let Some((sx, sy)) = crate::tiering::Settings::load().orb_pos {
+        if !MonitorFromPoint(POINT { x: sx + size / 2, y: sy + size / 2 }, MONITOR_DEFAULTTONULL).is_invalid() {
+            (x, y) = (sx, sy);
+        }
+    }
     let Ok(h) = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         class,
@@ -126,7 +249,12 @@ unsafe fn run(initial: &str) {
         return;
     };
     HWND_RAW.store(h.0 as isize, Ordering::Relaxed);
-    draw(h, initial);
+    // the window may land on a monitor with a different DPI than the system one
+    let want = SIZES[scale_index(GetDpiForWindow(h))];
+    if want != size {
+        resize_keep_center(h, want);
+    }
+    on_refresh(h);
     let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -135,81 +263,465 @@ unsafe fn run(initial: &str) {
     }
 }
 
-unsafe fn draw(h: HWND, name: &str) {
-    let size = SIZE_PX.load(Ordering::Relaxed);
-    let bytes = images(name)[if size >= 128 { 1 } else { 0 }];
-    let Ok(img) = tauri::image::Image::from_bytes(bytes) else { return };
-    let (w, hh) = (img.width() as i32, img.height() as i32);
-    let rgba = img.rgba();
-    let screen = GetDC(HWND::default());
-    let mem = CreateCompatibleDC(screen);
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -hh,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut c_void = std::ptr::null_mut();
-    if let Ok(bmp) = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0) {
-        if !bits.is_null() {
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * hh * 4) as usize);
-            for (d, s) in dst.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-                let a = s[3] as u32;
-                d[0] = (s[2] as u32 * a / 255) as u8; // premultiplied BGRA
-                d[1] = (s[1] as u32 * a / 255) as u8;
-                d[2] = (s[0] as u32 * a / 255) as u8;
-                d[3] = s[3];
+unsafe fn resize_keep_center(h: HWND, new: i32) {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let _ = SetWindowPos(h, HWND::default(), cx - new / 2, cy - new / 2, new, new, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// ---------------------------------------------------------------- surface + base sprite
+
+struct Surf {
+    mem: HDC,
+    bmp: HBITMAP,
+    bits: *mut u8,
+    px: i32,
+}
+thread_local! {
+    static SURF: RefCell<Option<Surf>> = const { RefCell::new(None) };
+    static BASE: RefCell<Option<(i32, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+/// Premultiplied BGRA pixels of the sprite for this size index.
+fn load_base(idx: usize) -> Option<Vec<u8>> {
+    let img = tauri::image::Image::from_bytes(SPRITES[idx]).ok()?;
+    let mut out = img.rgba().to_vec();
+    for p in out.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        let (r, g, b) = (p[0] as u32, p[1] as u32, p[2] as u32);
+        p[0] = (b * a / 255) as u8;
+        p[1] = (g * a / 255) as u8;
+        p[2] = (r * a / 255) as u8;
+    }
+    Some(out)
+}
+
+unsafe fn ensure_surf(px: i32) -> bool {
+    SURF.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(cur) = s.as_ref() {
+            if cur.px == px {
+                return true;
             }
-            if crate::diag::dev_on() {
-                // developer capture is on: red dot with a white ring, top right
-                let (cx, cy, r) = (w as f32 * 0.8, hh as f32 * 0.2, w as f32 * 0.17);
-                for y in 0..hh {
-                    for x in 0..w {
-                        let d = (((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)) as f32).sqrt();
-                        let px = &mut dst[((y * w + x) * 4) as usize..][..4];
-                        if d <= r * 0.72 {
-                            px.copy_from_slice(&[0x2a, 0x2a, 0xe0, 0xff]); // BGRA red
-                        } else if d <= r {
-                            px.copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+            let _ = DeleteObject(cur.bmp);
+            let _ = DeleteDC(cur.mem);
+            *s = None;
+        }
+        let screen = GetDC(HWND::default());
+        let mem = CreateCompatibleDC(screen);
+        ReleaseDC(HWND::default(), screen);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: px,
+                biHeight: -px,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        match CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0) {
+            Ok(bmp) if !bits.is_null() => {
+                SelectObject(mem, bmp);
+                *s = Some(Surf { mem, bmp, bits: bits as *mut u8, px });
+                true
+            }
+            _ => {
+                let _ = DeleteDC(mem);
+                false
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------- composing
+
+const CX: f32 = 144.0;
+const CY: f32 = 138.0;
+const R: f32 = 98.0;
+
+struct Frame {
+    audio: bool,
+    screen: bool,
+    camera: bool,
+    busy: bool,
+    hint: bool,
+    paused: bool,
+    hover: f32,
+    summon: f32,
+    sq: f32,
+    pulse: f32, // click pulse progress 0..1, or -1
+    dev: bool,
+    t: f32,
+    energy: f32,
+    op: f32,
+}
+
+/// Spring-animated scalars (orb thread only): hover 0..1, summon 0..1, squash (+ pressed, - stretch).
+#[derive(Clone, Copy, Default)]
+struct Anim {
+    hx: f32, hv: f32,
+    sx: f32, sv: f32,
+    qx: f32, qv: f32,
+    ox: f32,
+    last: u64,
+}
+thread_local!(static ANIM: std::cell::Cell<Anim> = std::cell::Cell::new(Anim::default()));
+
+fn spring(x: &mut f32, v: &mut f32, target: f32, k: f32, c: f32, dt: f32) {
+    *v += (k * (target - *x) - c * *v) * dt;
+    *x += *v * dt;
+}
+
+fn anim_targets() -> (f32, f32, f32) {
+    (
+        HOVER.load(Ordering::Relaxed) as u8 as f32,
+        SUMMONED.load(Ordering::Relaxed) as u8 as f32,
+        if PRESSED.load(Ordering::Relaxed) { 0.1 } else { 0.0 },
+    )
+}
+
+fn pulse_progress() -> f32 {
+    let at = CLICK_AT.load(Ordering::Relaxed);
+    if at == 0 {
+        return -1.0;
+    }
+    let p = now_ms().saturating_sub(at) as f32 / 380.0;
+    if p >= 1.0 { -1.0 } else { p }
+}
+
+fn settled() -> bool {
+    let a = ANIM.with(|a| a.get());
+    let (h, s, q) = anim_targets();
+    (a.hx - h).abs() < 0.004 && a.hv.abs() < 0.02 && (a.sx - s).abs() < 0.004 && a.sv.abs() < 0.02 && (a.qx - q).abs() < 0.002 && a.qv.abs() < 0.02 && pulse_progress() < 0.0 && (a.ox - op_target()).abs() < 0.004
+}
+
+fn needs_anim() -> bool {
+    BUSY.load(Ordering::Relaxed)
+        || HINT.load(Ordering::Relaxed)
+        || (AUDIO.load(Ordering::Relaxed) && !PAUSED.load(Ordering::Relaxed))
+        || !settled()
+}
+
+type Rgb = (f32, f32, f32);
+const TEAL: Rgb = (20.0, 200.0, 189.0);
+const AQUA: Rgb = (91.0, 232.0, 220.0);
+const CORAL: Rgb = (255.0, 110.0, 70.0);
+const AMBER: Rgb = (240.0, 184.0, 110.0);
+const RED: Rgb = (224.0, 42.0, 42.0);
+const WHITE: Rgb = (255.0, 255.0, 255.0);
+const OUTLINE: Rgb = (2.0, 8.0, 12.0);
+
+#[inline]
+fn put(p: &mut [u8], c: Rgb, a: f32) {
+    if a <= 0.002 {
+        return;
+    }
+    let a = a.min(1.0);
+    let ia = 1.0 - a;
+    p[0] = (c.2 * a + p[0] as f32 * ia).min(255.0) as u8;
+    p[1] = (c.1 * a + p[1] as f32 * ia).min(255.0) as u8;
+    p[2] = (c.0 * a + p[2] as f32 * ia).min(255.0) as u8;
+    p[3] = (255.0 * a + p[3] as f32 * ia).min(255.0) as u8;
+}
+
+#[inline]
+fn cov(sdf: f32, aa: f32) -> f32 {
+    (0.5 - sdf / aa).clamp(0.0, 1.0)
+}
+
+fn wrap_deg(a: f32) -> f32 {
+    let mut a = a % 360.0;
+    if a > 180.0 {
+        a -= 360.0;
+    } else if a < -180.0 {
+        a += 360.0;
+    }
+    a
+}
+
+/// Coverage of a ring segment: radius r0, width wd, centred on angle thc (deg), half span h (deg).
+#[inline]
+fn arc(d: f32, th: f32, r0: f32, wd: f32, thc: f32, h: f32, aa: f32) -> f32 {
+    let radial = cov((d - r0).abs() - wd * 0.5, aa);
+    if radial <= 0.0 {
+        return 0.0;
+    }
+    let dt = wrap_deg(th - thc).abs();
+    radial * ((h - dt).to_radians() * d / aa + 0.5).clamp(0.0, 1.0)
+}
+
+/// Filled disc (canvas units), AA, drawn into the bbox only.
+fn disc(dst: &mut [u8], px: i32, pxu: f32, cx: f32, cy: f32, r: f32, c: Rgb, a: f32) {
+    let (x0, x1) = (((cx - r - 2.0) / pxu).floor().max(0.0) as i32, ((cx + r + 2.0) / pxu).ceil().min(px as f32) as i32);
+    let (y0, y1) = (((cy - r - 2.0) / pxu).floor().max(0.0) as i32, ((cy + r + 2.0) / pxu).ceil().min(px as f32) as i32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (dx, dy) = ((x as f32 + 0.5) * pxu - cx, (y as f32 + 0.5) * pxu - cy);
+            let k = cov((dx * dx + dy * dy).sqrt() - r, pxu) * a;
+            put(&mut dst[((y * px + x) * 4) as usize..][..4], c, k);
+        }
+    }
+}
+
+/// Soft radial halo from r0 (alpha a0) fading to 0 at r1.
+fn halo(dst: &mut [u8], px: i32, pxu: f32, cx: f32, cy: f32, r0: f32, r1: f32, c: Rgb, a0: f32) {
+    let (x0, x1) = (((cx - r1) / pxu).floor().max(0.0) as i32, ((cx + r1) / pxu).ceil().min(px as f32) as i32);
+    let (y0, y1) = (((cy - r1) / pxu).floor().max(0.0) as i32, ((cy + r1) / pxu).ceil().min(px as f32) as i32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (dx, dy) = ((x as f32 + 0.5) * pxu - cx, (y as f32 + 0.5) * pxu - cy);
+            let d = (dx * dx + dy * dy).sqrt();
+            if d > r0 && d < r1 {
+                let k = 1.0 - (d - r0) / (r1 - r0);
+                put(&mut dst[((y * px + x) * 4) as usize..][..4], c, a0 * k * k);
+            }
+        }
+    }
+}
+
+/// A badge: dark outline, white ring, coloured core with a small highlight.
+fn badge(dst: &mut [u8], px: i32, pxu: f32, cx: f32, cy: f32, r: f32, c: Rgb) {
+    disc(dst, px, pxu, cx, cy, r + 5.5, OUTLINE, 0.55);
+    disc(dst, px, pxu, cx, cy, r + 3.0, WHITE, 1.0);
+    disc(dst, px, pxu, cx, cy, r, c, 1.0);
+    disc(dst, px, pxu, cx - r * 0.3, cy - r * 0.3, r * 0.38, WHITE, 0.45);
+}
+
+fn compose(dst: &mut [u8], base: &[u8], px: i32, f: &Frame) {
+    let pxu = 288.0 / px as f32;
+    if f.sq.abs() > 0.003 {
+        // squash / stretch against the contact point (bilinear resample of the sprite)
+        let (sx, sy) = (1.0 + f.sq * 0.6, 1.0 - f.sq);
+        let oy = CY + R;
+        for y in 0..px {
+            for x in 0..px {
+                let (u, v) = (CX + ((x as f32 + 0.5) * pxu - CX) / sx, oy + ((y as f32 + 0.5) * pxu - oy) / sy);
+                let (fx, fy) = (u / pxu - 0.5, v / pxu - 0.5);
+                let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+                let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+                let mut acc = [0.0f32; 4];
+                for (ox, oy2, w) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
+                    let (xx, yy) = (x0 + ox, y0 + oy2);
+                    if xx >= 0 && yy >= 0 && xx < px && yy < px {
+                        let s = &base[((yy * px + xx) * 4) as usize..][..4];
+                        for i in 0..4 {
+                            acc[i] += s[i] as f32 * w;
                         }
                     }
                 }
+                let d = &mut dst[((y * px + x) * 4) as usize..][..4];
+                for i in 0..4 {
+                    d[i] = acc[i] as u8;
+                }
             }
-            if HINT.load(Ordering::Relaxed) {
-                // soft amber badge, bottom right; the halo breathes with PULSE
-                let (cx, cy, r) = (w as f32 * 0.8, hh as f32 * 0.8, w as f32 * 0.13);
-                let halo = r * if PULSE.load(Ordering::Relaxed) { 1.9 } else { 1.45 };
-                for y in 0..hh {
-                    for x in 0..w {
-                        let d = (((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)) as f32).sqrt();
-                        let a: f32 = if d <= r { 1.0 } else if d <= halo { 0.35 * (1.0 - (d - r) / (halo - r)) } else { continue };
-                        let px = &mut dst[((y * w + x) * 4) as usize..][..4];
-                        // premultiplied BGRA of amber (240,184,110) over what is there
-                        let (b, g, rr) = (110.0 * a, 184.0 * a, 240.0 * a);
-                        px[0] = (px[0] as f32 * (1.0 - a) + b) as u8;
-                        px[1] = (px[1] as f32 * (1.0 - a) + g) as u8;
-                        px[2] = (px[2] as f32 * (1.0 - a) + rr) as u8;
-                        px[3] = (px[3] as f32 * (1.0 - a) + 255.0 * a) as u8;
+        }
+    } else {
+        dst.copy_from_slice(base);
+    }
+
+    // base adjustments: paused -> desaturated and dimmer; hover -> brighter; summoned -> dimmer
+    if f.paused || f.hover > 0.01 || f.summon > 0.01 {
+        let dim = 1.0 - 0.45 * f.summon.clamp(0.0, 1.0);
+        for y in 0..px {
+            for x in 0..px {
+                let p = &mut dst[((y * px + x) * 4) as usize..][..4];
+                if p[3] == 0 {
+                    continue;
+                }
+                if f.paused {
+                    let g = (p[0] as f32 * 0.114 + p[1] as f32 * 0.587 + p[2] as f32 * 0.299) * 0.82;
+                    for c in &mut p[..3] {
+                        *c = (*c as f32 * 0.15 + g * 0.85) as u8;
+                    }
+                }
+                let a = p[3] as f32 / 255.0;
+                let hv = if a > 0.98 { f.hover.max(0.0) * 0.16 } else { 0.0 };
+                for c in &mut p[..3] {
+                    let v = *c as f32;
+                    *c = ((v + (255.0 * a - v) * hv) * dim) as u8;
+                }
+            }
+        }
+    }
+
+    // ring-band overlays
+    let ring = f.audio || f.screen || f.busy || f.hover > 0.01 || f.pulse >= 0.0;
+    if ring {
+        let e = f.energy;
+        let head = (f.t * 225.0) % 360.0; // slow: one turn in 1.6 s
+        let lo = ((R - 9.0) / pxu) as i32;
+        let (ylo, yhi) = (((CY - R - 26.0) / pxu).floor().max(0.0) as i32, ((CY + R + 26.0) / pxu).ceil().min(px as f32) as i32);
+        let (xlo, xhi) = (((CX - R - 26.0) / pxu).floor().max(0.0) as i32, ((CX + R + 26.0) / pxu).ceil().min(px as f32) as i32);
+        let _ = lo;
+        for y in ylo..yhi {
+            for x in xlo..xhi {
+                let (dx, dy) = ((x as f32 + 0.5) * pxu - CX, (y as f32 + 0.5) * pxu - (CY));
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < R - 9.0 || d > R + 26.0 {
+                    continue;
+                }
+                let th = dy.atan2(dx).to_degrees();
+                let p = &mut dst[((y * px + x) * 4) as usize..][..4];
+                if f.hover > 0.01 {
+                    // soft "ready" ring just outside the rim, with a faint halo
+                    put(p, AQUA, cov((d - (R + 6.0)).abs() - 1.6, pxu) * 0.7 * f.hover);
+                    if d > R + 4.0 {
+                        let k = (1.0 - (d - R - 4.0) / 14.0).max(0.0);
+                        put(p, TEAL, k * k * 0.16 * f.hover);
+                    }
+                }
+                if f.pulse >= 0.0 {
+                    let q = 1.0 - f.pulse;
+                    put(p, WHITE, cov((d - (R + 2.0 + 22.0 * (1.0 - q * q))).abs() - 2.2, pxu) * q * q * 0.75);
+                    if d < R {
+                        put(p, AQUA, 0.25 * q * q * ((d - (R - 9.0)) / 9.0).clamp(0.0, 1.0));
+                    }
+                }
+                if f.audio {
+                    // rim glow that follows the level, soft halo outside, two sound arcs on each side
+                    let rim = cov((d - (R - 3.0)).abs() - 2.6, pxu);
+                    put(p, AQUA, rim * (0.12 + 0.75 * e));
+                    if d > R {
+                        let k = (1.0 - (d - R) / 9.0).max(0.0);
+                        put(p, TEAL, k * k * (0.08 + 0.4 * e));
+                    }
+                    for (r0, wd, a) in [(R + 11.0, 5.5, 0.4 + 0.6 * e), (R + 20.0, 5.0, 0.15 + 0.7 * e * e)] {
+                        for thc in [0.0, 180.0] {
+                            put(p, AQUA, arc(d, th, r0, wd, thc, 24.0, pxu) * a);
+                        }
+                    }
+                }
+                if f.screen {
+                    put(p, TEAL, arc(d, th, R + 9.0, 5.5, -90.0, 36.0, pxu) * 0.95);
+                }
+                if f.busy {
+                    let t = wrap_deg(head - th);
+                    let t = if t < 0.0 { t + 360.0 } else { t };
+                    let span = 120.0;
+                    if t < span + 4.0 {
+                        let radial = cov((d - (R - 2.5)).abs() - 2.6, pxu);
+                        let tail = (1.0 - t / span).clamp(0.0, 1.0);
+                        let headcap = (t.to_radians() * d / pxu + 0.5).clamp(0.0, 1.0);
+                        put(p, (210.0, 255.0, 250.0), radial * tail.powf(1.4) * headcap * 0.95);
                     }
                 }
             }
-            let old = SelectObject(mem, bmp);
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            let sz = SIZE { cx: w, cy: hh };
-            let src = POINT { x: 0, y: 0 };
-            let _ = UpdateLayeredWindow(h, screen, None, Some(&sz), mem, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
-            SelectObject(mem, old);
         }
-        let _ = DeleteObject(bmp);
     }
-    let _ = DeleteDC(mem);
-    ReleaseDC(HWND::default(), screen);
+
+    // badges
+    if f.camera {
+        badge(dst, px, pxu, CX - 70.0, CY + 70.0, 17.0, CORAL);
+    }
+    if f.hint {
+        let breathe = 0.5 + 0.5 * (f.t * 2.8).sin();
+        halo(dst, px, pxu, CX + 70.0, CY + 70.0, 15.0, 15.0 + 12.0 + 14.0 * breathe, AMBER, 0.55);
+        badge(dst, px, pxu, CX + 70.0, CY + 70.0, 14.0, AMBER);
+    }
+    if f.dev {
+        badge(dst, px, pxu, CX + 75.0, CY - 63.0, 13.0, RED);
+    }
+}
+
+fn frame_now() -> Frame {
+    let t = now_ms();
+    let audio = AUDIO.load(Ordering::Relaxed) && !PAUSED.load(Ordering::Relaxed);
+    let ts = t as f32 / 1000.0;
+    let age = t.saturating_sub(LEVEL_AT.load(Ordering::Relaxed));
+    let lv = f32::from_bits(LEVEL.load(Ordering::Relaxed));
+    let target = if age < 1500 { (lv * 4.0).min(1.0).powf(0.6) } else { 0.0 };
+    let breath = 0.18 + 0.14 * (ts * std::f32::consts::TAU / 3.2).sin();
+    // smooth towards the target so the glow does not flicker
+    thread_local!(static SM: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) });
+    let sm = SM.with(|c| {
+        let v = c.get();
+        let nv = v + (target - v) * if target > v { 0.5 } else { 0.18 };
+        c.set(nv);
+        nv
+    });
+    let an = ANIM.with(|c| {
+        let mut a = c.get();
+        let first = a.last == 0;
+        let dt = if a.last == 0 { 0.016 } else { (t.saturating_sub(a.last) as f32 / 1000.0).clamp(0.001, 0.05) };
+        a.last = t.max(1);
+        let (h, s, q) = anim_targets();
+        spring(&mut a.hx, &mut a.hv, h, 260.0, 24.0, dt);
+        spring(&mut a.sx, &mut a.sv, s, 180.0, 26.0, dt);
+        spring(&mut a.qx, &mut a.qv, q, 420.0, 16.0, dt);
+        let ot = op_target();
+        a.ox = if first { ot } else { a.ox + (ot - a.ox) * (1.0 - (-dt * 9.0).exp()) };
+        if (a.ox - ot).abs() < 0.004 { a.ox = ot; }
+        if (a.hx - h).abs() < 0.004 && a.hv.abs() < 0.02 { a.hx = h; a.hv = 0.0; }
+        if (a.sx - s).abs() < 0.004 && a.sv.abs() < 0.02 { a.sx = s; a.sv = 0.0; }
+        if (a.qx - q).abs() < 0.002 && a.qv.abs() < 0.02 { a.qx = q; a.qv = 0.0; }
+        c.set(a);
+        a
+    });
+    Frame {
+        audio,
+        screen: SCREEN.load(Ordering::Relaxed),
+        camera: CAMERA.load(Ordering::Relaxed),
+        busy: BUSY.load(Ordering::Relaxed),
+        hint: HINT.load(Ordering::Relaxed),
+        paused: PAUSED.load(Ordering::Relaxed),
+        hover: an.hx.clamp(0.0, 1.0),
+        summon: an.sx.clamp(0.0, 1.0),
+        sq: an.qx,
+        pulse: pulse_progress(),
+        op: an.ox.clamp(0.3, 1.0),
+        dev: crate::diag::dev_on(),
+        t: ts,
+        energy: sm.max(breath),
+    }
+}
+
+unsafe fn draw(h: HWND) {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    let px = r.right - r.left;
+    let Some(idx) = SIZES.iter().position(|s| *s == px) else { return };
+    let base_ok = BASE.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.as_ref().map(|x| x.0) != Some(px) {
+            *b = load_base(idx).map(|v| (px, v));
+        }
+        b.is_some()
+    });
+    if !base_ok || !ensure_surf(px) {
+        return;
+    }
+    let f = frame_now();
+    SURF.with(|s| {
+        BASE.with(|b| {
+            let (s, b) = (s.borrow(), b.borrow());
+            let (Some(s), Some(b)) = (s.as_ref(), b.as_ref()) else { return };
+            let dst = std::slice::from_raw_parts_mut(s.bits, (px * px * 4) as usize);
+            compose(dst, &b.1, px, &f);
+            let screen = GetDC(HWND::default());
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (f.op * 255.0).round() as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let sz = SIZE { cx: px, cy: px };
+            let src = POINT { x: 0, y: 0 };
+            let _ = UpdateLayeredWindow(h, screen, None, Some(&sz), s.mem, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+            ReleaseDC(HWND::default(), screen);
+        });
+    });
+}
+
+unsafe fn on_refresh(h: HWND) {
+    draw(h);
+    let need = needs_anim();
+    if need {
+        let ms = if !settled() { 16 } else if BUSY.load(Ordering::Relaxed) { 33 } else { 50 };
+        SetTimer(h, TIMER_ANIM, ms, None);
+        TIMER_ON.store(true, Ordering::Relaxed);
+    } else if TIMER_ON.swap(false, Ordering::Relaxed) {
+        let _ = KillTimer(h, TIMER_ANIM);
+    }
 }
 
 fn cursor() -> (i32, i32) {
@@ -223,24 +735,22 @@ fn cursor() -> (i32, i32) {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_SET_STATE => {
-            CUR_IMG.store(wp.0, Ordering::Relaxed);
-            draw(h, NAMES.get(wp.0).copied().unwrap_or("idle"));
+        WM_REFRESH => {
+            on_refresh(h);
             return LRESULT(0);
         }
-        WM_SET_HINT => {
-            if wp.0 != 0 {
-                SetTimer(h, 77, 900, None);
-            } else {
-                let _ = KillTimer(h, 77);
+        WM_TIMER if wp.0 == TIMER_ANIM => {
+            on_refresh(h);
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let want = SIZES[scale_index((wp.0 & 0xffff) as u32)];
+            let mut r = RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            if want != r.right - r.left {
+                resize_keep_center(h, want);
             }
-            PULSE.store(false, Ordering::Relaxed);
-            draw(h, NAMES.get(CUR_IMG.load(Ordering::Relaxed)).copied().unwrap_or("idle"));
-            return LRESULT(0);
-        }
-        WM_TIMER if wp.0 == 77 => {
-            PULSE.fetch_xor(true, Ordering::Relaxed);
-            draw(h, NAMES.get(CUR_IMG.load(Ordering::Relaxed)).copied().unwrap_or("idle"));
+            on_refresh(h);
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -253,34 +763,61 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             ORG[1].store(r.top, Ordering::Relaxed);
             DOWN.store(true, Ordering::Relaxed);
             DRAGGED.store(false, Ordering::Relaxed);
+            PRESSED.store(true, Ordering::Relaxed);
+            on_refresh(h);
             SetCapture(h);
             return LRESULT(0);
         }
-        WM_MOUSEMOVE if DOWN.load(Ordering::Relaxed) => {
-            let (cx, cy) = cursor();
-            let (dx, dy) = (cx - CUR[0].load(Ordering::Relaxed), cy - CUR[1].load(Ordering::Relaxed));
-            if !DRAGGED.load(Ordering::Relaxed) && (dx * dx + dy * dy) > 16 {
-                DRAGGED.store(true, Ordering::Relaxed);
+        WM_MOUSEMOVE => {
+            if !HOVER.swap(true, Ordering::Relaxed) {
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut t);
+                on_refresh(h);
+                hover_changed(true);
             }
-            if DRAGGED.load(Ordering::Relaxed) {
-                let _ = SetWindowPos(h, HWND::default(), ORG[0].load(Ordering::Relaxed) + dx, ORG[1].load(Ordering::Relaxed) + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if DOWN.load(Ordering::Relaxed) {
+                let (cx, cy) = cursor();
+                let (dx, dy) = (cx - CUR[0].load(Ordering::Relaxed), cy - CUR[1].load(Ordering::Relaxed));
+                if !DRAGGED.load(Ordering::Relaxed) && (dx * dx + dy * dy) > 16 {
+                    DRAGGED.store(true, Ordering::Relaxed);
+                    PRESSED.store(false, Ordering::Relaxed);
+                    on_refresh(h);
+                }
+                if DRAGGED.load(Ordering::Relaxed) {
+                    let _ = SetWindowPos(h, HWND::default(), ORG[0].load(Ordering::Relaxed) + dx, ORG[1].load(Ordering::Relaxed) + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            if HOVER.swap(false, Ordering::Relaxed) {
+                on_refresh(h);
+                hover_changed(false);
             }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
             let was = DOWN.swap(false, Ordering::Relaxed);
             let _ = ReleaseCapture();
+            PRESSED.store(false, Ordering::Relaxed);
+            if was && !DRAGGED.load(Ordering::Relaxed) {
+                CLICK_AT.store(now_ms().max(1), Ordering::Relaxed);
+            }
+            on_refresh(h);
             if was && !DRAGGED.load(Ordering::Relaxed) {
                 if let Some(app) = APP.get() {
                     crate::toggle_panel(app);
                 }
+            } else if was {
+                drag_done(h);
             }
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
             if let Ok(m) = CreatePopupMenu() {
-                let _ = AppendMenuW(m, MF_STRING, 1, w!("Show panel"));
-                let _ = AppendMenuW(m, MF_STRING, 2, w!("Pause all"));
+                let _ = AppendMenuW(m, MF_STRING, 1, w!("Ask Adsum"));
+                let _ = AppendMenuW(m, MF_STRING, 2, w!("Pause all senses"));
+                let _ = AppendMenuW(m, MF_STRING, 5, w!("Settings"));
                 let _ = AppendMenuW(m, MF_STRING, 4, w!("Export diagnostics..."));
                 let _ = AppendMenuW(m, MF_STRING, 3, w!("Quit"));
                 let (cx, cy) = cursor();
@@ -296,6 +833,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                         3 => app.exit(0),
                         4 => crate::diag::open_export(app),
+                        5 => crate::panel::open_settings(app, None),
                         _ => {}
                     }
                 }
@@ -309,6 +847,46 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)
+}
+
+/// After a drag: snap to the work-area edges within ~24 px (one third of the orb window), remember the
+/// position, and let an attached surface follow.
+unsafe fn drag_done(h: HWND) {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    let sz = r.right - r.left;
+    let hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(hm, &mut mi).as_bool() {
+        return;
+    }
+    let wa = mi.rcWork;
+    let snap = sz / 3;
+    let (mut x, mut y) = (r.left, r.top);
+    if (x - wa.left).abs() < snap {
+        x = wa.left;
+    } else if (wa.right - r.right).abs() < snap {
+        x = wa.right - sz;
+    }
+    if (y - wa.top).abs() < snap {
+        y = wa.top;
+    } else if (wa.bottom - r.bottom).abs() < snap {
+        y = wa.bottom - sz;
+    }
+    x = x.clamp(wa.left, (wa.right - sz).max(wa.left));
+    y = y.clamp(wa.top, (wa.bottom - sz).max(wa.top));
+    if (x, y) != (r.left, r.top) {
+        let _ = SetWindowPos(h, HWND::default(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if let Some(app) = APP.get() {
+        let st = app.state::<std::sync::Arc<crate::AppState>>().inner().clone();
+        {
+            let mut s = st.settings.lock();
+            s.orb_pos = Some((x, y));
+            s.save();
+        }
+        crate::panel::orb_moved(app);
+    }
 }
 
 /// Hand freed heap pages back to the OS (called after the model or the panel is released).

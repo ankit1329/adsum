@@ -117,6 +117,8 @@ pub struct Settings {
     pub text_scale: u32,
     /// UI accent for chrome (focus, selection, send button); "" = brand teal. Brand art never changes.
     pub accent: String,
+    /// keep the ask surface loaded in the background (first open is instant; costs memory while idle)
+    pub instant_open: bool,
     /// autopilot: decides when senses that auto mode started should stop (never touches senses the user turned on)
     pub autopilot: bool,
     /// "gentle" | "balanced" | "strict"
@@ -142,7 +144,7 @@ pub fn default_quick_actions() -> Vec<String> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint".into(), hint_audio: "hint".into(), memory: true, memory_days: 90, hotkeys: Default::default(), panel_set: false, panel_w: 0, panel_h: 0, panel_dx: 0, panel_dy: 0, orb_opacity: 90, captions: true, surface_free: false, surface_pos: Default::default(), orb_pos: None, orb_idle: "dock".into(), glass: "tint".into(), quick_actions: default_quick_actions(), font_ui: "Segoe UI Variable Text".into(), font_answer: "Segoe UI Variable Text".into(), font_code: "Cascadia Code".into(), font_caption: "Segoe UI Variable Small".into(), text_scale: 100, accent: String::new(), autopilot: true, autopilot_level: "balanced".into(), autopilot_smart: true, start_with_windows: false }
+        Self { tier: "auto".into(), recheck: false, user_name: String::new(), assistant_name: "Adsum".into(), glossary: String::new(), budget_usd: crate::usage::DEFAULT_BUDGET_USD, block_list: crate::guard::DEFAULT_BLOCK_LIST.into(), debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint".into(), hint_audio: "hint".into(), memory: true, memory_days: 90, hotkeys: Default::default(), panel_set: false, panel_w: 0, panel_h: 0, panel_dx: 0, panel_dy: 0, orb_opacity: 90, captions: true, surface_free: false, surface_pos: Default::default(), orb_pos: None, orb_idle: "dock".into(), glass: "tint".into(), quick_actions: default_quick_actions(), font_ui: "Segoe UI Variable Text".into(), font_answer: "Segoe UI Variable Text".into(), font_code: "Cascadia Code".into(), font_caption: "Segoe UI Variable Small".into(), text_scale: 100, accent: String::new(), instant_open: false, autopilot: true, autopilot_level: "balanced".into(), autopilot_smart: true, start_with_windows: false }
     }
 }
 impl Settings {

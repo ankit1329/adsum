@@ -100,11 +100,29 @@ fn set_frost(p: &WebviewWindow, on: bool) {
     } else {
         let _ = p.set_effects(None);
     }
-    let _ = p.set_shadow(on);
     unsafe {
         use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND};
         let pref = if on { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
         let _ = DwmSetWindowAttribute(HWND(hwnd_of(p) as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of_val(&pref) as u32);
+    }
+}
+
+/// Click-through on/off with raw styles (WS_EX_LAYERED | WS_EX_TRANSPARENT). Never use tao's
+/// set_ignore_cursor_events / show / hide on this window: tao re-applies its own window flags, including a stale
+/// "hidden" flag, which hid the surface right after we showed it (reopen failed after the first close).
+fn set_click_through(h: isize, on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    unsafe {
+        let hw = HWND(h as *mut _);
+        let ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
+        let bits = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+        let new = if on { ex | bits } else { ex & !bits };
+        if new != ex {
+            let _ = SetWindowLongPtrW(hw, GWL_EXSTYLE, new);
+            if on {
+                let _ = SetLayeredWindowAttributes(hw, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
     }
 }
 
@@ -141,8 +159,21 @@ pub fn is_open() -> bool {
     OPEN.load(Ordering::SeqCst)
 }
 
+static LAST_TOGGLE: AtomicU64 = AtomicU64::new(0);
+
 fn act(app: &AppHandle, a: Act) {
     let t0 = Instant::now();
+    let a = if a == Act::Toggle {
+        let now = ms();
+        let last = LAST_TOGGLE.swap(now, Ordering::SeqCst);
+        if last != 0 && now.saturating_sub(last) < 400 {
+            return; // a double click or an impatient second click: ignore
+        }
+        // still being created / loading: a second click means "show", never "close"
+        if matches!(*STATE.lock(), PS::Creating) { Act::Show } else { a }
+    } else {
+        a
+    };
     match a {
         Act::Toggle => {
             if OPEN.load(Ordering::SeqCst) {
@@ -166,10 +197,23 @@ fn act(app: &AppHandle, a: Act) {
     }
 }
 
+/// A cold open is waking the surface up: the orb shows its light-arc until the page has loaded, so nobody clicks twice.
+static WAKING: AtomicBool = AtomicBool::new(false);
+
 fn open_now(app: &AppHandle, t0: Instant) {
     let f = foreign_fg();
     if f != 0 {
         PREV_FG.store(f, Ordering::SeqCst);
+    }
+    if matches!(*STATE.lock(), PS::None | PS::Creating) && !WAKING.swap(true, Ordering::SeqCst) {
+        crate::orb::set_busy(true);
+        // safety net: never leave the arc running if the page never reports back
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(20));
+            if WAKING.swap(false, Ordering::SeqCst) {
+                crate::orb::set_busy(false);
+            }
+        });
     }
     OPEN.store(true, Ordering::SeqCst);
     crate::orb::set_summoned(true);
@@ -256,6 +300,9 @@ fn create(app: &AppHandle) {
         .visible(false)
         .on_page_load(|_, p| {
             if matches!(p.event(), tauri::webview::PageLoadEvent::Finished) {
+                if WAKING.swap(false, Ordering::SeqCst) {
+                    crate::orb::set_busy(false);
+                }
                 if let Some(t) = *T0.lock() {
                     crate::diag::event("panel_loaded", json!({"load_ms": t.elapsed().as_millis() as u64}));
                 }
@@ -297,14 +344,13 @@ fn apply(app: &AppHandle, focus: bool) {
     }
     set_frost(&p, open && frost());
     // Open: takes clicks. Peek: click-through; a hint's buttons take clicks only while the pointer is over the bubble.
-    let _ = p.set_ignore_cursor_events(!open);
+    set_click_through(h, !open);
     let gen = HIT_POLL.fetch_add(1, Ordering::SeqCst) + 1;
     if !open && PEEK_HIT.load(Ordering::SeqCst) {
         start_hit_poll(app, gen);
     }
     if open && focus {
         force_fg(h);
-        let _ = p.set_focus();
     }
     *LAYOUT.lock() = (up, left);
     let _ = app.emit_to("panel", "surface", json!({"open": open, "up": up, "left": left, "focus": open && focus}));
@@ -334,7 +380,7 @@ fn start_hit_poll(app: &AppHandle, gen: u64) {
             };
             if inside != hit {
                 hit = inside;
-                let _ = p.set_ignore_cursor_events(!hit);
+                set_click_through(hwnd_of(&p), !hit);
             }
             std::thread::sleep(Duration::from_millis(80));
         }
@@ -347,11 +393,10 @@ fn do_hide(app: &AppHandle, s: &mut PS) {
         // Truly hidden (never a visible-but-transparent window that takes clicks). We show the window with
         // raw Win32 calls (to avoid stealing focus), so tao's own visibility flag can be stale and its hide()
         // a no-op: hide with Win32 too, and make it click-through as a belt-and-braces measure.
-        let _ = p.set_ignore_cursor_events(true);
+        set_click_through(hwnd_of(&p), true);
         unsafe {
             let _ = ShowWindow(HWND(hwnd_of(&p) as *mut _), SW_HIDE);
         }
-        let _ = p.hide();
     }
     HIT_POLL.fetch_add(1, Ordering::SeqCst);
     let _ = app.emit_to("panel", "surface", json!({"open": false, "hidden": true}));
@@ -373,7 +418,7 @@ fn spawn_idle_destroy(app: &AppHandle, gen: u64) {
             if !matches!(&*s, PS::Hidden(g) if *g == gen) {
                 return; // shown again, or destroyed from elsewhere
             }
-            if st.flags.lock().camera {
+            if st.flags.lock().camera || st.settings.lock().instant_open {
                 continue; // camera in use: keep the webview that holds it
             }
             break s;
@@ -796,9 +841,6 @@ pub fn focus_toggle(app: &AppHandle) {
                     PREV_FG.store(f, Ordering::SeqCst);
                 }
                 force_fg(ph);
-                if let Some(p) = app.get_webview_window("panel") {
-                    let _ = p.set_focus();
-                }
             } else {
                 action = "show";
                 show(&app);

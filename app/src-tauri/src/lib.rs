@@ -340,6 +340,13 @@ fn set_setting(app: AppHandle, st: St, key: String, value: serde_json::Value) ->
                 }
             }
             "text_scale" => s.text_scale = value.as_f64().ok_or("text_scale must be a number")?.round().clamp(90.0, 130.0) as u32,
+            "instant_open" => {
+                s.instant_open = value.as_bool().ok_or("instant_open must be a bool")?;
+                if s.instant_open {
+                    let app2 = app.clone();
+                    std::thread::spawn(move || panel::warm(&app2));
+                }
+            }
             "accent" => {
                 // UI accent for chrome only (never the brand art): "" = brand teal, else #rrggbb
                 let v = value.as_str().ok_or("accent must be a string")?.trim().to_string();
@@ -762,6 +769,14 @@ pub fn run() {
             });
             mock::start_transcript(&h, &state);
             mock::start_ui_demo(&h);
+            // "Instant first open": load the surface quietly a few seconds after start (it stays warm)
+            if state.settings.lock().instant_open {
+                let h4 = h.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(5));
+                    panel::warm(&h4);
+                });
+            }
             Ok(())
         })
         .on_window_event(|w, ev| {

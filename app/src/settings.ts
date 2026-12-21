@@ -133,6 +133,7 @@ $("main").innerHTML = [
       ${row("Orb opacity", "How solid the orb is at rest (100% is fully opaque). It turns fully solid on hover, drag and while answering.", `<div class="slider"><span class="orbprev" id="orbprev"></span><input type="range" id="opacity" min="50" max="100" step="1" /><span class="val" id="opv"></span></div>`)}
       ${row("When idle", "Dock: after a few quiet seconds near a screen edge it tucks in, leaving a slim sliver; hover it or press the summon shortcut to bring it back. It never docks while a sense is on.", `<select id="orbidle" class="w200"><option value="dock">Dock to the screen edge</option><option value="stay">Stay where it is</option><option value="hidden">Hidden (shortcut and tray only)</option></select>`)}
       ${row("Surface glass", "Tinted is the lightest. Frosted uses Windows' blur behind the surface, which can stutter while dragging on some PCs. Solid reduces transparency.", `<select id="glass" class="w200"><option value="tint">Tinted glass</option><option value="frost">Frosted (Windows blur)</option><option value="solid">Solid (reduce transparency)</option></select>`)}
+      ${row("Instant first open", "Keeps the ask surface loaded in the background so it opens instantly, even the first time. Uses about 200 MB of memory while idle; turn off to free it (the first open then takes a second or two).", sw("instant"))}
       ${row("Live captions beside the orb", "While audio is on and the surface is closed, the latest lines float next to the orb, then fade.", sw("captions"))}
       ${row("Surface position", `<span id="posline"></span>`, `<button class="btn ghost" id="reattach">Re-attach to orb</button>`)}
       ${msgRow}
@@ -259,6 +260,7 @@ async function load() {
   $("sttline").innerHTML = `${esc(st.stt)}${st.tier ? ` · using <b>${esc(st.tier)}</b>` : ""}${inst.length ? ` · installed: ${inst.map(esc).join(", ")}` : ""}`;
   setOpacity(s.orb_opacity ?? 90, false);
   $<HTMLInputElement>("captions").checked = s.captions !== false;
+  $<HTMLInputElement>("instant").checked = (s as unknown as { instant_open?: boolean }).instant_open !== false;
   $<HTMLSelectElement>("orbidle").value = s.orb_idle || "dock";
   $<HTMLSelectElement>("glass").value = s.glass || "tint";
   $<HTMLTextAreaElement>("qa").value = (s.quick_actions || []).join("\n");
@@ -357,6 +359,7 @@ function setOpacity(v: number, save: boolean) {
 }
 $("opacity").addEventListener("input", (e) => setOpacity(Number((e.target as HTMLInputElement).value), true));
 bindSwitch("captions", "captions");
+bindSwitch("instant", "instant_open");
 for (const [id, key] of [["orbidle", "orb_idle"], ["glass", "glass"]] as const) $(id).addEventListener("change", (e) => set(key, (e.target as HTMLSelectElement).value).then(() => flash(id)).catch((x) => alertMsg(id, err(x))));
 $("qa").addEventListener("change", (e) => {
   const v = (e.target as HTMLTextAreaElement).value.split("\n").map((x) => x.trim()).filter(Boolean);

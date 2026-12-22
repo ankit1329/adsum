@@ -299,6 +299,11 @@ pub(crate) fn recheck_core(parakeet_dir: &std::path::Path, windows: &[(&'static 
     Ok((out, load, dec))
 }
 
+/// Is the loaded model (named after its folder) the one in `dir`?
+fn same_model(live: Option<&str>, dir: &std::path::Path) -> bool {
+    live.is_some() && live == dir.file_name().and_then(|n| n.to_str())
+}
+
 /// Accurate re-check of the last 30 s per active channel (setting, default off). Returns replacement texts and a note.
 pub(crate) fn recheck(app: &App, st: &Arc<AppState>) -> (Vec<(&'static str, String)>, Option<String>) {
     let f = *st.flags.lock();
@@ -309,6 +314,10 @@ pub(crate) fn recheck(app: &App, st: &Arc<AppState>) -> (Vec<(&'static str, Stri
         start_download(app, st, Tier::Parakeet);
         return (vec![], Some("re-check skipped: accurate model is downloading".into()));
     };
+    // the lines already came from this model: a second copy costs ~1.2 GB and makes the question wait
+    if same_model(st.slot.lock().as_ref().map(|s| s.model_name.as_str()), &p) {
+        return (vec![], None);
+    }
     crate::hygiene::touch(Tier::Parakeet);
     let t = Instant::now();
     let mut wins: Vec<(&'static str, Vec<f32>)> = vec![];
@@ -335,5 +344,19 @@ pub(crate) fn recheck(app: &App, st: &Arc<AppState>) -> (Vec<(&'static str, Stri
             crate::diag::event("recheck_failed", serde_json::json!({"err": e}));
             (vec![], Some(format!("re-check failed: {e}")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_model;
+    use std::path::Path;
+
+    #[test]
+    fn recheck_is_skipped_only_when_the_accurate_model_is_live() {
+        let p = Path::new("models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8");
+        assert!(same_model(Some("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"), p));
+        assert!(!same_model(Some("sherpa-onnx-moonshine-tiny-en-int8"), p));
+        assert!(!same_model(None, p));
     }
 }

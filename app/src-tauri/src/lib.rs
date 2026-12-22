@@ -39,10 +39,10 @@ use engine::{App, Eng};
 use models::Tier;
 use tiering::Settings;
 use tauri::menu::{Menu, MenuItem};
-use tauri::{RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{RunEvent, WindowEvent};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_global_shortcut::ShortcutState;
 
 #[derive(Default, Clone, Copy, Serialize)]
 struct Flags {

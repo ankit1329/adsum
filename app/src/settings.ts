@@ -698,7 +698,7 @@ function fontPreviews() {
     const v = $<HTMLInputElement>(k).value.trim();
     const chain = k === "font_code" ? 'Consolas, monospace' : '"Segoe UI", system-ui, sans-serif';
     $(`${k}-prev`).style.fontFamily = v ? `"${v.replace(/"/g, "")}", ${chain}` : chain;
-    const known = !v || !installed.length || installed.some((f) => f.toLowerCase() === v.toLowerCase() || v.toLowerCase().startsWith(f.toLowerCase()));
+    const known = !v || v === FONT_DEFAULT[k] || !installed.length ||installed.some((f) => f.toLowerCase() === v.toLowerCase() || v.toLowerCase().startsWith(f.toLowerCase()));
     const m = $(`${k}-msg`);
     m.textContent = known ? "" : `"${v}" is not installed on this PC: the fallback font is used until it is.`;
     m.className = known ? "msg" : "msg err";

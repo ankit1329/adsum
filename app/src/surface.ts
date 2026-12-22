@@ -450,6 +450,8 @@ function grabCamera(): string | null {
 const els = new Map<number, HTMLElement>();
 let stick = true;
 thr.addEventListener("scroll", () => (stick = thr.scrollHeight - thr.scrollTop - thr.clientHeight < 48), { passive: true });
+// the live strip, hints and chips take height from the thread: keep the latest answer in view
+new ResizeObserver(() => scrollEnd()).observe(thr);
 function scrollEnd(force = false) {
   if (thr.querySelector(".empty")) thr.scrollTop = 0; // the greeting reads from the top
   else if (force || stick) thr.scrollTop = thr.scrollHeight;
@@ -518,7 +520,8 @@ function actsEl(m: Msg) {
   }
   const t = document.createElement("span");
   t.className = "meta";
-  t.textContent = timeOf(m.ts) + (info ? `  ·  ${info.split(" · ")[0]}` : "");
+  const stopped = m.notes?.split("; ").includes("stopped") ? "Stopped  ·  " : "";
+  t.textContent = stopped + timeOf(m.ts) + (info ? `  ·  ${info.split(" · ")[0]}` : "");
   a.append(t);
   return a;
 }
@@ -1357,7 +1360,7 @@ function renderTray() {
       est += f.tokens;
     }
     if (c.transcript) {
-      box.append(chip(I.wave, "Transcript", `${c.transcript.lines} lines${c.transcript.summary ? " + summary" : ""}`, "transcript", "This session's transcript (older parts summarised)"));
+      box.append(chip(I.wave, "Transcript", `${c.transcript.lines} line${c.transcript.lines === 1 ? "" : "s"}${c.transcript.summary ? " + summary" : ""}`, "transcript", "This session's transcript (older parts summarised)"));
       if (!excluded.has("transcript")) est += c.transcript.tokens;
     }
     if (c.memory) {
@@ -1429,11 +1432,17 @@ $("tr-close").addEventListener("click", () => ($("trpane").hidden = true));
 
 let tickerOn = false;
 let tickT = 0;
+let trayT = 0;
 listen<Line>("transcript", (e) => {
   lines.push(e.payload);
   if (lines.length > 60) lines.shift();
   if (open) {
     renderLive();
+    // the Transcript chip appears and counts up while you watch (at most every 2 s)
+    trayT ||= window.setTimeout(() => {
+      trayT = 0;
+      loadCtx();
+    }, 2000);
     const pane = $("trpane");
     if (!pane.hidden) {
       const list = $("trlist");

@@ -198,7 +198,10 @@ pub fn start(ch: Arc<Channel>, loopback: bool, seg: Option<Sender<Vec<f32>>>) ->
         })
         .map_err(|e| e.to_string())?;
     ready_rx.recv().map_err(|e| e.to_string())??;
-    *ch.stop.lock() = Some(stop_tx);
+    // on, off, on while a slow device was still opening: the earlier stream must not live on unseen
+    if let Some(old) = ch.stop.lock().replace(stop_tx) {
+        let _ = old.send(Ctl::Stop);
+    }
     Ok(())
 }
 

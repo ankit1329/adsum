@@ -835,6 +835,7 @@ async function send(text?: string) {
     autosize();
   }
   asking = true;
+  stopRequested = false;
   showPending(question);
   H.classList.add("busy");
   updateSend();
@@ -844,6 +845,7 @@ async function send(text?: string) {
   let id: number | undefined;
   try {
     if (camPending) await camPending;
+    if (stopRequested) throw "Stopped"; // pressed while the camera was starting: nothing was sent yet
     const r = await invoke<AskRes>("ask", { question, cameraJpegB64: excluded.has("camera") ? null : grabCamera(), exclude: ex });
     id = live?.id ?? [...turns].reverse().find((t) => t.role === "assistant")?.ts;
     const info = `$${r.cost_usd.toFixed(4)} · in ${fmtK(r.input_tokens)} / out ${fmtK(r.output_tokens)} tokens · ${(r.ms / 1000).toFixed(1)} s · ${r.model}`;
@@ -888,7 +890,9 @@ async function send(text?: string) {
   loadCtx();
 }
 
+let stopRequested = false;
 function stopAsk() {
+  stopRequested = true;
   invoke("cancel_ask").catch((e) => toast(err(e), true));
 }
 

@@ -108,7 +108,7 @@ fn pause_for(why: u32) {
         if !(f.mic || f.sys || f.screen || f.camera || f.files) {
             return;
         }
-        crate::pause_all(&app, &st);
+        crate::stop_all_senses(&app, &st);
         AWAY.store(why, Ordering::Relaxed);
     });
 }

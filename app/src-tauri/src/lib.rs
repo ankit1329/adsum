@@ -263,10 +263,16 @@ pub(crate) fn sense_failed(app: &AppHandle, name: &str, reason: &str) {
     panel::notice(app, format!("{what} stopped: {reason}"), true);
 }
 
+/// Stop everything because the user asked to.
 pub(crate) fn pause_all(app: &AppHandle, st: &Arc<AppState>) {
+    autopilot::suppress_all(); // or auto mode would turn things straight back on
+    stop_all_senses(app, st);
+}
+
+/// Stop everything. Used directly for lock and sleep, which must not hold auto mode back afterwards.
+pub(crate) fn stop_all_senses(app: &AppHandle, st: &Arc<AppState>) {
     diag::event("pause_all", json!({}));
     panel::remember_set(st); // so "resume" (pause / all hotkeys) can restore what was on
-    autopilot::suppress_all(); // or auto mode would turn things straight back on
     *st.flags.lock() = Flags::default();
     st.mic.stop();
     st.sys.stop();

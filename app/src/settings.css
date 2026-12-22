@@ -46,6 +46,10 @@ option { background: var(--ink-hi); }
 .btns { display: flex; gap: 8px; flex-wrap: wrap; }
 .msg { font-size: 12.5px; color: var(--text-3); min-height: 0; }
 .msg.ok { color: var(--teal-2); } .msg.err { color: var(--err-text); }
+.grp > .msg.inline { padding: 0 16px 12px; }
+.li .reset.arm { width: auto; padding: 0 9px; font-size: 12px; white-space: nowrap; color: var(--err-text); background: color-mix(in srgb, var(--red) 15%, transparent); }
+#ap_why { border-top: 0; min-height: 0; padding-top: 0; }
+#ap_why[hidden] { display: none; }
 .hk { width: 170px; text-align: center; cursor: pointer; font-variant-numeric: tabular-nums; caret-color: transparent; }
 .hk.rec { box-shadow: inset 0 0 0 1.5px var(--teal); color: var(--teal-2); }
 .hk.bad { box-shadow: inset 0 0 0 1.5px var(--err-text); }

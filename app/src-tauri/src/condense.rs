@@ -127,7 +127,8 @@ pub fn plan_condense(summary_chars: usize, lines_chars: &[usize]) -> Option<usiz
 }
 
 pub(crate) fn haiku_req(system: &str, user: String, max_tokens: u32) -> Value {
-    json!({"model": HAIKU, "max_tokens": max_tokens, "output_config": {"effort": "low"}, "system": system, "messages": [{"role":"user","content": user}]})
+    // thinking is on by default and counts against max_tokens, which these small budgets cannot spare
+    json!({"model": HAIKU, "max_tokens": max_tokens, "thinking": {"type": "disabled"}, "output_config": {"effort": "low"}, "system": system, "messages": [{"role":"user","content": user}]})
 }
 
 /// Fold the oldest chat turns into a short "earlier in this chat" summary (budget is checked by the caller).
@@ -303,5 +304,6 @@ mod tests {
         assert!(b.get("fallbacks").is_none());
         assert_eq!(b["model"], "claude-haiku-5-5");
         assert_eq!(b["output_config"]["effort"], "low");
+        assert_eq!(b["thinking"]["type"], "disabled");
     }
 }

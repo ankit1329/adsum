@@ -40,6 +40,12 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 static T0: Mutex<Option<Instant>> = Mutex::new(None);
 static FOCUS_ASK: AtomicBool = AtomicBool::new(false);
 static PREV_FG: AtomicIsize = AtomicIsize::new(0);
+/// The page has loaded and is listening for events.
+static PAGE_READY: AtomicBool = AtomicBool::new(false);
+/// Opened without taking the keyboard (a notice): a cold start must not steal focus either.
+static QUIET: AtomicBool = AtomicBool::new(false);
+/// Messages the page has not shown yet (it was closed or still loading).
+static NOTICES: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
 
 /// The user summoned the surface (bar / conversation).
 static OPEN: AtomicBool = AtomicBool::new(false);
@@ -143,20 +149,58 @@ fn idle_destroy() -> Duration {
     Duration::from_secs(std::env::var("ADSUM_PANEL_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600))
 }
 
+// STATE is held across window calls that wait for the main thread, so the main thread must never take it:
+// everything reachable from a tray / menu / sync command hands over to a thread.
 pub fn toggle(app: &AppHandle) {
-    act(app, Act::Toggle);
+    let app = app.clone();
+    std::thread::spawn(move || act(&app, Act::Toggle));
 }
+/// Call from a background thread only.
 pub fn show(app: &AppHandle) {
     act(app, Act::Show);
 }
 pub fn hide(app: &AppHandle) {
-    act(app, Act::Hide);
+    let app = app.clone();
+    std::thread::spawn(move || act(&app, Act::Hide));
 }
 pub fn warm(app: &AppHandle) {
-    act(app, Act::Warm);
+    if STATE.try_lock().map_or(false, |s| !matches!(*s, PS::None)) {
+        return; // the webview already exists (or is on its way)
+    }
+    let app = app.clone();
+    std::thread::spawn(move || act(&app, Act::Warm));
 }
 pub fn is_open() -> bool {
     OPEN.load(Ordering::SeqCst)
+}
+pub fn page_ready() -> bool {
+    PAGE_READY.load(Ordering::SeqCst)
+}
+
+/// Tell the user something from the backend. A loaded page gets "notice" {text, error} and shows it (as a bubble
+/// beside the orb while closed). Without one the message waits in `take_notices` and the page is created for it.
+pub(crate) fn notice(app: &AppHandle, text: impl Into<String>, error: bool) {
+    let text: String = text.into();
+    crate::diag::event("notice", json!({"error": error}));
+    let v = json!({"text": text, "error": error});
+    if !PAGE_READY.load(Ordering::SeqCst) {
+        {
+            let mut q = NOTICES.lock();
+            if q.last() != Some(&v) {
+                q.push(v.clone());
+            }
+            if q.len() > 10 {
+                q.remove(0);
+            }
+        }
+        warm(app);
+    }
+    let _ = app.emit_to("panel", "notice", v);
+}
+
+#[tauri::command]
+pub fn take_notices() -> Vec<serde_json::Value> {
+    std::mem::take(&mut *NOTICES.lock())
 }
 
 static LAST_TOGGLE: AtomicU64 = AtomicU64::new(0);
@@ -215,17 +259,39 @@ fn open_now(app: &AppHandle, t0: Instant) {
             }
         });
     }
+    QUIET.store(false, Ordering::SeqCst);
     OPEN.store(true, Ordering::SeqCst);
     crate::orb::set_summoned(true);
     *T0.lock() = Some(t0);
     sync(app, true);
 }
 
-/// Open without taking the keyboard (dev demo / programmatic use).
+/// Open without taking the keyboard (notices, dev demo / programmatic use).
 pub fn open_quiet(app: &AppHandle) {
+    let f = foreign_fg();
+    if f != 0 {
+        PREV_FG.store(f, Ordering::SeqCst);
+    }
+    QUIET.store(true, Ordering::SeqCst);
     OPEN.store(true, Ordering::SeqCst);
     crate::orb::set_summoned(true);
-    sync(app, false);
+    sync_soon(app, false);
+}
+
+fn sync_soon(app: &AppHandle, focus: bool) {
+    let app = app.clone();
+    std::thread::spawn(move || sync(&app, focus));
+}
+
+/// Move / resize the visible surface from a thread (never on the main thread: see `toggle`).
+fn reapply(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let s = STATE.lock();
+        if matches!(*s, PS::Visible) {
+            apply(&app, false);
+        }
+    });
 }
 
 /// Collapse to the orb (the page may stay as a peek). Gives the keyboard back to the previous window when we had it.
@@ -282,6 +348,7 @@ fn create(app: &AppHandle) {
         let g = st.settings.lock().glass.clone();
         GLASS.store(glass_id(&g), Ordering::SeqCst);
         FROST_ON.store(false, Ordering::SeqCst);
+        PAGE_READY.store(false, Ordering::SeqCst);
     }
     let (w, h) = SIZES.lock()[0];
     let built = WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("panel.html".into()))
@@ -300,6 +367,7 @@ fn create(app: &AppHandle) {
         .visible(false)
         .on_page_load(|_, p| {
             if matches!(p.event(), tauri::webview::PageLoadEvent::Finished) {
+                PAGE_READY.store(true, Ordering::SeqCst);
                 if WAKING.swap(false, Ordering::SeqCst) {
                     crate::orb::set_busy(false);
                 }
@@ -322,7 +390,7 @@ fn create(app: &AppHandle) {
         spawn_idle_destroy(app, g);
     }
     // the page needs a moment to boot; showing an empty transparent window is harmless, but give it ~1 frame
-    sync(app, OPEN.load(Ordering::SeqCst));
+    sync(app, OPEN.load(Ordering::SeqCst) && !QUIET.load(Ordering::SeqCst));
 }
 
 /// Lock is held by the caller (state Visible). Resize + position in one call, then show.
@@ -435,6 +503,7 @@ fn spawn_idle_destroy(app: &AppHandle, gen: u64) {
             }
         }
         crate::diag::event("panel_destroyed_idle", json!({}));
+        PAGE_READY.store(false, Ordering::SeqCst);
         let reopen = {
             let mut s = STATE.lock();
             let r = matches!(&*s, PS::Destroying { reopen: true });
@@ -471,6 +540,7 @@ pub fn on_destroyed(app: &AppHandle) {
             let mut s = STATE.lock();
             if !matches!(&*s, PS::Destroying { .. }) {
                 *s = PS::None; // destroyed from outside: next open recreates it
+                PAGE_READY.store(false, Ordering::SeqCst);
                 OPEN.store(false, Ordering::SeqCst);
                 PEEK.store(false, Ordering::SeqCst);
                 crate::orb::set_summoned(false);
@@ -645,13 +715,7 @@ fn drag_end(app: &AppHandle) {
 
 /// The orb was dragged: an attached surface (or a peek) follows it.
 pub fn orb_moved(app: &AppHandle) {
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let s = STATE.lock();
-        if matches!(*s, PS::Visible) {
-            apply(&app, false);
-        }
-    });
+    reapply(app);
 }
 
 // ---------------------------------------------------------------- page commands
@@ -675,10 +739,7 @@ pub fn surface_size(app: AppHandle, mode: String, w: f64, h: f64, anchor: Option
     };
     let showing_this = OPEN.load(Ordering::SeqCst) == (i == 0);
     if changed && showing_this {
-        let s = STATE.lock();
-        if matches!(*s, PS::Visible) {
-            apply(&app, false);
-        }
+        reapply(&app);
     }
     let (up, left) = *LAYOUT.lock();
     json!({"open": OPEN.load(Ordering::SeqCst), "up": up, "left": left})
@@ -693,7 +754,7 @@ pub fn surface_peek(app: AppHandle, on: bool, interactive: bool) {
         if OPEN.load(Ordering::SeqCst) {
             return;
         }
-        sync(&app, false);
+        sync_soon(&app, false);
     }
 }
 
@@ -706,20 +767,29 @@ pub fn surface_open(app: AppHandle) {
 }
 
 /// "Resume" in the quick actions: bring back the senses that were on before the last pause / stop all
-/// (Mic + System audio + Screen when there is no previous set). Same as the "all senses" hotkey.
+/// (nothing when there is no previous set). Same as the pause / resume hotkey.
 #[tauri::command(async)]
 pub fn resume_senses(app: AppHandle, st: State<'_, Arc<crate::AppState>>) {
     let f = *st.flags.lock();
     if !(f.mic || f.sys || f.screen || f.camera || f.files) {
-        toggle_all(&app, st.inner(), "all");
+        toggle_all(&app, st.inner(), "pause");
     }
+}
+
+/// What "resume" would turn on; empty = nothing to resume.
+#[tauri::command]
+pub fn resume_set() -> Vec<String> {
+    let Some(set) = *LAST_SET.lock() else { return vec![] };
+    ["mic", "sys", "screen", "camera", "files"].into_iter().zip(set).filter(|(_, on)| *on).map(|(n, _)| n.to_string()).collect()
 }
 
 /// Current mode for a page that just loaded.
 #[tauri::command]
 pub fn surface_state() -> serde_json::Value {
     let (up, left) = *LAYOUT.lock();
-    json!({"open": OPEN.load(Ordering::SeqCst), "visible": matches!(*STATE.lock(), PS::Visible), "up": up, "left": left})
+    // runs on the main thread: never wait for STATE here
+    let visible = STATE.try_lock().map_or(true, |s| matches!(*s, PS::Visible));
+    json!({"open": OPEN.load(Ordering::SeqCst), "visible": visible, "up": up, "left": left})
 }
 
 /// Forget the dragged position: the surface follows the orb again.
@@ -732,10 +802,7 @@ pub fn surface_reattach(app: AppHandle) {
         cfg.surface_pos.clear();
         cfg.save();
     }
-    let s = STATE.lock();
-    if matches!(*s, PS::Visible) {
-        apply(&app, false);
-    }
+    reapply(&app);
 }
 
 // ---------------------------------------------------------------- settings window
@@ -858,53 +925,130 @@ pub fn take_focus_ask() -> bool {
 
 // ---------------------------------------------------------------- insert an answer into the previous app
 
-fn clip_get() -> Option<String> {
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    unsafe {
-        OpenClipboard(HWND::default()).ok()?;
-        let out = (|| {
-            let h = GetClipboardData(13).ok()?; // CF_UNICODETEXT
-            let g = windows::Win32::Foundation::HGLOBAL(h.0);
-            let p = GlobalLock(g) as *const u16;
-            if p.is_null() {
-                return None;
-            }
-            let mut n = 0;
-            while *p.add(n) != 0 && n < 50_000_000 {
-                n += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-            let _ = GlobalUnlock(g);
-            Some(s)
-        })();
-        let _ = CloseClipboard();
-        out
+/// Everything on the clipboard that is plain memory (text, images as DIB, file lists, rich text...).
+type Clip = Vec<(u32, Vec<u8>)>;
+const CLIP_CAP: usize = 128 * 1024 * 1024;
+
+fn clip_open() -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    for _ in 0..10 {
+        if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    false
 }
 
-fn clip_set(text: &str) -> Result<(), String> {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+fn clip_save() -> Option<Clip> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EnumClipboardFormats, GetClipboardData};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    if !clip_open() {
+        return None;
+    }
+    let mut out: Clip = vec![];
+    let (mut total, mut f) = (0usize, 0u32);
     unsafe {
-        OpenClipboard(HWND::default()).map_err(|e| format!("clipboard busy: {e}"))?;
-        let r = (|| -> Result<(), String> {
-            EmptyClipboard().map_err(|e| e.to_string())?;
-            let g = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2).map_err(|e| e.to_string())?;
-            let p = GlobalLock(g) as *mut u16;
-            if p.is_null() {
-                return Err("clipboard memory".into());
+        loop {
+            f = EnumClipboardFormats(f);
+            if f == 0 {
+                break;
             }
-            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            // these are GDI objects or owner-private handles, not memory blocks
+            if matches!(f, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E) || (0x200..=0x3FF).contains(&f) {
+                continue;
+            }
+            let Ok(h) = GetClipboardData(f) else { continue };
+            let g = HGLOBAL(h.0);
+            let n = GlobalSize(g);
+            if n == 0 || total + n > CLIP_CAP {
+                continue;
+            }
+            let p = GlobalLock(g) as *const u8;
+            if p.is_null() {
+                continue;
+            }
+            out.push((f, std::slice::from_raw_parts(p, n).to_vec()));
+            total += n;
             let _ = GlobalUnlock(g);
-            SetClipboardData(13, HANDLE(g.0)).map_err(|e| e.to_string())?;
-            Ok(())
-        })();
+        }
+        let _ = CloseClipboard();
+    }
+    Some(out)
+}
+
+/// Clipboard must be open and emptied by us.
+unsafe fn clip_put(format: u32, bytes: &[u8]) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?;
+    let p = GlobalLock(g) as *mut u8;
+    if p.is_null() {
+        let _ = GlobalFree(g);
+        return Err("clipboard memory".into());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    let _ = GlobalUnlock(g);
+    if let Err(e) = SetClipboardData(format, HANDLE(g.0)) {
+        let _ = GlobalFree(g);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Replace the clipboard with these items (an empty list clears it).
+fn clip_write(items: &[(u32, Vec<u8>)]) -> Result<(), String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard};
+    if !clip_open() {
+        return Err("another app is using the clipboard".into());
+    }
+    unsafe {
+        let mut r = EmptyClipboard().map_err(|e| e.to_string());
+        if r.is_ok() {
+            for (f, b) in items {
+                if let Err(e) = clip_put(*f, b) {
+                    r = Err(e);
+                }
+            }
+        }
         let _ = CloseClipboard();
         r
     }
+}
+
+fn pid_of(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+/// Short name of a window's app: the last part of its title ("x - Word" -> "Word"), else the process name.
+fn window_name(h: isize) -> Option<String> {
+    let hw = HWND(h as *mut _);
+    let mut buf = [0u16; 256];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hw, &mut buf) };
+    let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    let mut last = title.as_str();
+    for sep in [" - ", " | ", " \u{2014} "] {
+        last = last.rsplit(sep).next().unwrap_or(last);
+    }
+    let last = last.trim();
+    if !last.is_empty() && last.chars().count() <= 40 {
+        return Some(last.to_string());
+    }
+    crate::hints::os::process_name(pid_of(hw)).map(|p| crate::hints::os::friendly(&p))
+}
+
+/// The app "Insert" would paste into, or None.
+#[tauri::command]
+pub fn insert_target() -> Option<String> {
+    let prev = PREV_FG.load(Ordering::SeqCst);
+    if prev == 0 || !unsafe { IsWindow(HWND(prev as *mut _)).as_bool() } {
+        return None;
+    }
+    window_name(prev)
 }
 
 /// Ctrl+Enter on an answer: paste it into the window you were in before summoning Adsum (clipboard + Ctrl+V), then
@@ -915,10 +1059,29 @@ pub fn insert_into_app(text: String) -> Result<(), String> {
     if prev == 0 || !unsafe { IsWindow(HWND(prev as *mut _)).as_bool() } {
         return Err("No previous window to insert into. Click into the app first, then summon Adsum.".into());
     }
-    let old = clip_get();
-    clip_set(&text)?;
+    let old = clip_save();
+    let restore = |old: &Option<Clip>| {
+        if let Some(items) = old {
+            let _ = clip_write(items);
+        }
+    };
+    let wide: Vec<u8> = text.encode_utf16().chain(std::iter::once(0)).flat_map(|c| c.to_le_bytes()).collect();
+    if let Err(e) = clip_write(&[(13, wide)]) {
+        restore(&old); // 13 = CF_UNICODETEXT
+        return Err(format!("Could not use the clipboard: {e}"));
+    }
     force_fg(prev);
-    std::thread::sleep(Duration::from_millis(120));
+    let target = pid_of(HWND(prev as *mut _));
+    let focused = (0..20).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        pid_of(unsafe { GetForegroundWindow() }) == target
+    });
+    if !focused {
+        restore(&old);
+        let name = window_name(prev).unwrap_or_else(|| "the previous window".into());
+        return Err(format!("Could not switch back to {name}, so nothing was pasted. Click into it and try again."));
+    }
+    std::thread::sleep(Duration::from_millis(100));
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS;
         // make sure Alt/Shift from the summon chord are up, then Ctrl+V
@@ -931,9 +1094,7 @@ pub fn insert_into_app(text: String) -> Result<(), String> {
         keybd_event(0x11, 0, KEYEVENTF_KEYUP, 0);
     }
     std::thread::sleep(Duration::from_millis(350));
-    if let Some(o) = old {
-        let _ = clip_set(&o);
-    }
+    restore(&old);
     crate::diag::event("insert_into_app", json!({"chars": text.chars().count()}));
     Ok(())
 }
@@ -1003,24 +1164,37 @@ pub fn on_shortcut(app: &AppHandle, sc: &Shortcut, pressed: bool) {
 }
 
 fn set_sense_checked(app: &AppHandle, st: &Arc<crate::AppState>, name: &str, on: bool) {
+    crate::autopilot::user_set(name, on); // switched by hand: auto mode leaves it alone
     if name == "camera" && on {
         act(app, Act::Warm); // the camera is held by the panel webview: make sure it exists (hidden is fine)
     }
     if let Err(e) = crate::apply_sense(app, st, name, on) {
         crate::diag::event("hotkey_error", json!({"key": name, "err": e}));
-        let _ = app.emit("hotkey-error", format!("Could not turn {name} {}: {e}", if on { "on" } else { "off" }));
+        let label = match name {
+            "mic" => "the microphone",
+            "sys" => "system audio",
+            "screen" => "screen",
+            "camera" => "the camera",
+            _ => "files",
+        };
+        notice(app, format!("Could not turn {label} {}: {e}", if on { "on" } else { "off" }), true);
     }
 }
 
-/// "pause" and "all": any sense on -> remember the set, turn everything off; otherwise restore the last set
-/// (or Mic + System + Screen when there is none).
+/// "pause" and "all": any sense on -> remember the set, turn everything off; otherwise restore the last set.
+/// With no remembered set only "all" turns on Mic + System + Screen: "pause" never turns anything on by itself.
 fn toggle_all(app: &AppHandle, st: &Arc<crate::AppState>, id: &str) {
     let f = *st.flags.lock();
     if f.mic || f.sys || f.screen || f.camera || f.files {
         crate::diag::event("hotkey", json!({"key": id, "action": "all_off"}));
         crate::pause_all(app, st); // remembers the set via remember_set
     } else {
-        let set = (*LAST_SET.lock()).unwrap_or([true, true, true, false, false]);
+        let last = *LAST_SET.lock();
+        let set = match last {
+            Some(set) => set,
+            None if id == "all" => [true, true, true, false, false],
+            None => return,
+        };
         crate::diag::event("hotkey", json!({"key": id, "action": "all_on", "set": set}));
         for (name, on) in ["mic", "sys", "screen", "camera", "files"].into_iter().zip(set) {
             if on {
@@ -1043,13 +1217,63 @@ pub fn register_all(app: &AppHandle) {
     let st = app.state::<Arc<crate::AppState>>().inner().clone();
     let s = st.settings.lock().clone();
     let gs = app.global_shortcut();
+    let mut failed: Vec<String> = vec![];
     for i in 0..TABLE.len() {
-        match parse(&effective(&s, i)) {
-            Ok(sc) => match gs.register(sc.clone()) {
-                Ok(()) => REG.lock()[i] = Some(sc),
-                Err(e) => crate::diag::event("hotkey_error", json!({"key": TABLE[i].0, "err": e.to_string()})),
-            },
-            Err(e) => crate::diag::event("hotkey_error", json!({"key": TABLE[i].0, "err": e})),
+        let combo = effective(&s, i);
+        let r = parse(&combo).and_then(|sc| gs.register(sc.clone()).map(|()| sc).map_err(|e| e.to_string()));
+        match r {
+            Ok(sc) => REG.lock()[i] = Some(sc),
+            Err(e) => {
+                crate::diag::event("hotkey_error", json!({"key": TABLE[i].0, "err": e}));
+                failed.push(format!("{combo} ({})", TABLE[i].2));
+            }
+        }
+    }
+    if !failed.is_empty() {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3)); // the app is still setting up
+            notice(&app, format!("Shortcuts that do not work (another app uses them): {}. Pick others in Settings.", failed.join("; ")), true);
+        });
+    }
+}
+
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+static SUSPEND_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Settings is recording a new combination: our own hotkeys must not fire (or swallow the keys) meanwhile.
+/// Resumes by itself after a minute in case the page never says so.
+#[tauri::command]
+pub fn suspend_hotkeys(app: AppHandle, on: bool) {
+    let gen = SUSPEND_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    set_suspended(&app, on);
+    if on {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            if SUSPEND_GEN.load(Ordering::SeqCst) == gen {
+                set_suspended(&app, false);
+            }
+        });
+    }
+}
+
+fn set_suspended(app: &AppHandle, on: bool) {
+    if SUSPENDED.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    // REG is never held across plugin calls: they wait for the main thread, where the handler locks REG
+    let regs: [Option<Shortcut>; 8] = REG.lock().clone();
+    let gs = app.global_shortcut();
+    for (i, sc) in regs.into_iter().enumerate() {
+        let Some(sc) = sc else { continue };
+        if on {
+            let _ = gs.unregister(sc.clone());
+        } else if !gs.is_registered(sc.clone()) {
+            if let Err(e) = gs.register(sc.clone()) {
+                REG.lock()[i] = None;
+                crate::diag::event("hotkey_error", json!({"key": TABLE[i].0, "err": e.to_string()}));
+                notice(app, format!("A shortcut stopped working, another app took it: {}", TABLE[i].2), true);
+            }
         }
     }
 }
@@ -1080,6 +1304,9 @@ pub fn set_hotkey(app: AppHandle, st: State<'_, Arc<crate::AppState>>, id: Strin
     gs.register(sc.clone()).map_err(|_| "taken by another app, kept the old shortcut".to_string())?;
     if let Some(o) = old {
         let _ = gs.unregister(o);
+    }
+    if SUSPENDED.load(Ordering::SeqCst) {
+        let _ = gs.unregister(sc.clone()); // registered only to check it is free; `resume` registers it
     }
     REG.lock()[i] = Some(sc);
     {

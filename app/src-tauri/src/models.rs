@@ -102,7 +102,9 @@ pub fn download(t: Tier, models_dir: &Path, progress: &dyn Fn(&str, u64, u64)) -
         let target = target.clone();
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
-            .timeout(None)
+            // blocking client: applies to the headers and to each read, not to the whole download, so a stalled
+            // connection fails (and can be retried) instead of hanging forever
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| e.to_string())?;
         let mut resp = client.get(t.url()).send().map_err(|e| format!("download failed: {e}"))?;

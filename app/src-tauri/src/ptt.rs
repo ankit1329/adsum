@@ -30,6 +30,18 @@ fn emit(app: &AppHandle, phase: &str, text: &str, level: f32) {
     let _ = app.emit_to("panel", "ptt", json!({"phase": phase, "text": text, "level": level}));
 }
 
+/// The last event must not be lost on a surface that is still loading (a cold start).
+fn deliver(app: &AppHandle, phase: &str, text: &str) {
+    let t = Instant::now();
+    if !crate::panel::page_ready() {
+        while !crate::panel::page_ready() && t.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200)); // its listeners register just after the load
+    }
+    emit(app, phase, text, 0.0);
+}
+
 fn run(app: &AppHandle, gen: u64) {
     let st = app.state::<Arc<AppState>>().inner().clone();
     let t0 = Instant::now();
@@ -51,9 +63,11 @@ fn run(app: &AppHandle, gen: u64) {
     let ch = crate::audio::Channel::new("ptt");
     if let Err(e) = crate::audio::start(ch.clone(), false, None) {
         HELD.store(false, Ordering::SeqCst);
-        emit(app, "error", &format!("Microphone: {e}"), 0.0);
+        crate::orb::set_ptt(false); // an earlier press may have left it to us
+        deliver(app, "error", &format!("Microphone: {e}"));
         return;
     }
+    crate::orb::set_ptt(true);
     // give the surface a moment to exist before the first event
     std::thread::sleep(Duration::from_millis(120));
     emit(app, "listening", "", 0.0);
@@ -75,6 +89,9 @@ fn run(app: &AppHandle, gen: u64) {
         emit(app, "partial", &partial, lv);
     }
     ch.stop();
+    if GEN.load(Ordering::SeqCst) == gen {
+        crate::orb::set_ptt(false); // unless a newer press is already recording
+    }
     let samples = ch.snapshot();
     if samples.len() < (crate::audio::SR as usize * 3) / 10 {
         emit(app, "cancel", "", 0.0);
@@ -95,11 +112,11 @@ fn run(app: &AppHandle, gen: u64) {
             if text.is_empty() {
                 emit(app, "cancel", "", 0.0);
             } else {
-                emit(app, "final", &text, 0.0);
+                deliver(app, "final", &text);
             }
         }
-        Some(Err(e)) => emit(app, "error", &e, 0.0),
-        None => emit(app, "error", "The speech model took too long to load.", 0.0),
+        Some(Err(e)) => deliver(app, "error", &e),
+        None => deliver(app, "error", "The speech model took too long to load."),
     }
     crate::orb::trim_memory();
 }

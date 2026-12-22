@@ -43,6 +43,117 @@ static SUMMONED: AtomicBool = AtomicBool::new(false);
 static PRESSED: AtomicBool = AtomicBool::new(false);
 static CLICK_AT: AtomicU64 = AtomicU64::new(0);
 static HOVER_CB: OnceLock<fn(bool)> = OnceLock::new();
+/// Push-to-talk is recording (shown like any other listening).
+static PTT: AtomicBool = AtomicBool::new(false);
+static HINT_AT: AtomicU64 = AtomicU64::new(0);
+const HINT_BREATHE_MS: u64 = 8000;
+/// The PC is locked: nothing may switch itself on.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+/// Another launch asks this instance to show itself (wParam = data folder tag).
+const WM_SUMMON: u32 = WM_APP + 2;
+
+pub(crate) fn app() -> Option<&'static AppHandle> {
+    APP.get()
+}
+
+pub fn locked() -> bool {
+    LOCKED.load(Ordering::Relaxed)
+}
+
+pub fn set_ptt(on: bool) {
+    flag(&PTT, on);
+}
+
+/// FNV-1a of the data folder: test copies with their own folder don't collide.
+fn instance_tag() -> u64 {
+    let dir = crate::diag::data_dir().map(|d| d.to_string_lossy().to_lowercase()).unwrap_or_default();
+    dir.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// One Adsum per data folder. False = another one is running (it was asked to show itself): exit.
+pub fn single_instance() -> bool {
+    use windows::Win32::System::Threading::CreateMutexW;
+    let tag = instance_tag();
+    let name: Vec<u16> = format!("Local\\Adsum-{tag:016x}").encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let Ok(h) = CreateMutexW(None, false, windows::core::PCWSTR(name.as_ptr())) else { return true };
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return true; // the handle is deliberately never closed: held for the life of the process
+        }
+        let _ = CloseHandle(h);
+        if !std::env::args().any(|a| a == "--background") {
+            let mut prev = HWND::default();
+            while let Ok(w) = FindWindowExW(HWND::default(), prev, w!("AdsumOrb"), windows::core::PCWSTR::null()) {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(w, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid); // so it can take the keyboard
+                let _ = PostMessageW(w, WM_SUMMON, WPARAM(tag as usize), LPARAM(0));
+                prev = w;
+            }
+        }
+    }
+    false
+}
+
+/// Why senses were paused behind the user's back (1 = locked, 2 = slept), to be told when they are back.
+static AWAY: AtomicU32 = AtomicU32::new(0);
+
+/// Locked or going to sleep: nothing keeps listening or watching.
+fn pause_for(why: u32) {
+    let Some(app) = APP.get() else { return };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let st = app.state::<std::sync::Arc<crate::AppState>>().inner().clone();
+        let f = *st.flags.lock();
+        if !(f.mic || f.sys || f.screen || f.camera || f.files) {
+            return;
+        }
+        crate::pause_all(&app, &st);
+        AWAY.store(why, Ordering::Relaxed);
+    });
+}
+
+/// The user is back: a message posted while away would have expired unseen.
+fn welcome_back() {
+    let why = match AWAY.swap(0, Ordering::Relaxed) {
+        1 => "was locked",
+        2 => "went to sleep",
+        _ => return,
+    };
+    let Some(app) = APP.get() else { return };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        crate::panel::notice(&app, format!("Senses were paused because the PC {why}. Resume turns them back on."), false);
+    });
+}
+
+/// Monitors changed: keep the orb's home on a connected screen.
+unsafe fn rehome(h: HWND) {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    let sz = r.right - r.left;
+    let (hx, hy) = (HOME[0].load(Ordering::Relaxed), HOME[1].load(Ordering::Relaxed));
+    let hm = MonitorFromPoint(POINT { x: hx + sz / 2, y: hy + sz / 2 }, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(hm, &mut mi).as_bool() {
+        return;
+    }
+    let wa = mi.rcWork;
+    let x = hx.clamp(wa.left, (wa.right - sz).max(wa.left));
+    let y = hy.clamp(wa.top, (wa.bottom - sz).max(wa.top));
+    HOME[0].store(x, Ordering::Relaxed);
+    HOME[1].store(y, Ordering::Relaxed);
+    DOCKED.store(false, Ordering::Relaxed);
+    DOCK_ARMED.store(false, Ordering::Relaxed);
+    let _ = KillTimer(h, TIMER_DOCK);
+    SLIDE.with(|s| s.set(None));
+    let _ = SetWindowPos(h, HWND::default(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    on_refresh(h);
+    if let Some(app) = APP.get() {
+        crate::panel::orb_moved(app);
+    }
+}
 
 static OPACITY: AtomicU32 = AtomicU32::new(0x3F666666); // 0.9
 
@@ -149,7 +260,15 @@ pub fn set_senses(audio: bool, screen: bool, camera: bool) {
 
 /// Soft amber "hint" badge (a source is active while its sense is off).
 pub fn set_hint(on: bool) {
+    if on && !HINT.load(Ordering::Relaxed) {
+        HINT_AT.store(now_ms(), Ordering::Relaxed);
+    }
     flag(&HINT, on);
+}
+
+/// The badge breathes for a few seconds, then stays still (no animation loop for as long as music plays).
+fn hint_breathing() -> bool {
+    HINT.load(Ordering::Relaxed) && now_ms().saturating_sub(HINT_AT.load(Ordering::Relaxed)) < HINT_BREATHE_MS
 }
 
 /// A slow rotating light arc around the rim while an ask is running.
@@ -213,6 +332,7 @@ fn active() -> bool {
         || SUMMONED.load(Ordering::Relaxed)
         || HOVER.load(Ordering::Relaxed)
         || DOWN.load(Ordering::Relaxed)
+        || PTT.load(Ordering::Relaxed)
 }
 
 fn sliding() -> bool {
@@ -290,7 +410,9 @@ unsafe fn undock(h: HWND) {
 unsafe fn idle_tick(h: HWND) {
     let mode = IDLE_MODE.load(Ordering::Relaxed);
     let vis = IsWindowVisible(h).as_bool();
-    if mode == 2 {
+    // "hidden" only hides an orb with nothing on: listening / watching always shows
+    let sensing = AUDIO.load(Ordering::Relaxed) || SCREEN.load(Ordering::Relaxed) || CAMERA.load(Ordering::Relaxed) || PTT.load(Ordering::Relaxed);
+    if mode == 2 && !sensing {
         if vis {
             let _ = ShowWindow(h, SW_HIDE);
         }
@@ -404,6 +526,7 @@ unsafe fn run() {
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
     }
     create_hit(hinst.into());
+    let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(h, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION);
     on_refresh(h);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -518,6 +641,8 @@ struct Frame {
     pulse: f32, // click pulse progress 0..1, or -1
     dev: bool,
     auto: bool,
+    /// the hint badge has stopped breathing
+    still: bool,
     t: f32,
     energy: f32,
     op: f32,
@@ -565,8 +690,9 @@ fn settled() -> bool {
 fn needs_anim() -> bool {
     sliding()
         || BUSY.load(Ordering::Relaxed)
-        || HINT.load(Ordering::Relaxed)
+        || hint_breathing()
         || (AUDIO.load(Ordering::Relaxed) && !PAUSED.load(Ordering::Relaxed))
+        || PTT.load(Ordering::Relaxed)
         || !settled()
 }
 
@@ -782,7 +908,7 @@ fn compose(dst: &mut [u8], base: &[u8], px: i32, f: &Frame) {
         badge(dst, px, pxu, CX - 70.0, CY + 70.0, 17.0, CORAL);
     }
     if f.hint {
-        let breathe = 0.5 + 0.5 * (f.t * 2.8).sin();
+        let breathe = if f.still { 0.5 } else { 0.5 + 0.5 * (f.t * 2.8).sin() };
         halo(dst, px, pxu, CX + 70.0, CY + 70.0, 15.0, 15.0 + 12.0 + 14.0 * breathe, AMBER, 0.55);
         badge(dst, px, pxu, CX + 70.0, CY + 70.0, 14.0, AMBER);
     }
@@ -796,7 +922,8 @@ fn compose(dst: &mut [u8], base: &[u8], px: i32, f: &Frame) {
 
 fn frame_now() -> Frame {
     let t = now_ms();
-    let audio = AUDIO.load(Ordering::Relaxed) && !PAUSED.load(Ordering::Relaxed);
+    let ptt = PTT.load(Ordering::Relaxed);
+    let audio = ptt || (AUDIO.load(Ordering::Relaxed) && !PAUSED.load(Ordering::Relaxed));
     let ts = t as f32 / 1000.0;
     let age = t.saturating_sub(LEVEL_AT.load(Ordering::Relaxed));
     let lv = f32::from_bits(LEVEL.load(Ordering::Relaxed));
@@ -834,8 +961,9 @@ fn frame_now() -> Frame {
         camera: CAMERA.load(Ordering::Relaxed),
         busy: BUSY.load(Ordering::Relaxed),
         hint: HINT.load(Ordering::Relaxed),
-        paused: PAUSED.load(Ordering::Relaxed),
-        hover: an.hx.clamp(0.0, 1.0),
+        paused: PAUSED.load(Ordering::Relaxed) && !ptt,
+        still: !hint_breathing(),
+        hover:an.hx.clamp(0.0, 1.0),
         summon: an.sx.clamp(0.0, 1.0),
         sq: an.qx,
         pulse: pulse_progress(),
@@ -928,6 +1056,41 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 resize_keep_center(h, want);
             }
             on_refresh(h);
+            return LRESULT(0);
+        }
+        WM_SUMMON => {
+            if wp.0 == instance_tag() as usize {
+                if let Some(app) = APP.get() {
+                    let app = app.clone();
+                    std::thread::spawn(move || crate::panel::show(&app));
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_WTSSESSION_CHANGE => {
+            match wp.0 as u32 {
+                WTS_SESSION_LOCK => {
+                    LOCKED.store(true, Ordering::Relaxed);
+                    pause_for(1);
+                }
+                WTS_SESSION_UNLOCK => {
+                    LOCKED.store(false, Ordering::Relaxed);
+                    welcome_back();
+                }
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_POWERBROADCAST => {
+            match wp.0 as u32 {
+                PBT_APMSUSPEND => pause_for(2),
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND if !LOCKED.load(Ordering::Relaxed) => welcome_back(),
+                _ => {}
+            }
+            return LRESULT(1);
+        }
+        WM_DISPLAYCHANGE => {
+            rehome(h);
             return LRESULT(0);
         }
         WM_DESTROY => {

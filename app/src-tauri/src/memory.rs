@@ -453,7 +453,7 @@ fn haiku(user: &str, budget: f64, timeout_s: u64) -> Result<String, String> {
     crate::usage::check_budget(budget)?;
     let key = crate::ask::get_key().ok_or("no key")?;
     let body = json!({
-        "model": crate::condense::HAIKU, "max_tokens": 1500, "output_config": {"effort": "low"}, "system": SYSTEM,
+        "model": crate::condense::HAIKU, "max_tokens": 1500, "thinking": {"type": "disabled"}, "output_config": {"effort": "low"}, "system": SYSTEM,
         "messages": [{"role": "user", "content": user}]
     });
     let resp = reqwest::blocking::Client::builder()
@@ -481,8 +481,11 @@ fn haiku(user: &str, budget: f64, timeout_s: u64) -> Result<String, String> {
     if out.trim().is_empty() { Err("empty summary".into()) } else { Ok(out) }
 }
 
-/// Summarise `i` and write it into session `id` (ended or snapshot). On summariser failure the running
-/// summary is stored as-is. Returns false when there was nothing worth storing (row removed if `final_`).
+const UNAVAILABLE: &str = "(Summary unavailable: it could not be generated.)";
+
+/// Summarise `i` and write it into session `id` (ended or snapshot). On summariser failure a summary already
+/// stored by an earlier snapshot is kept; failing that the running summary is stored as-is.
+/// Returns false when there was nothing worth storing (row removed if `final_`).
 pub fn store(c: &Connection, id: i64, i: &Input, final_: bool, summarise: &dyn Fn(&str) -> Result<String, String>) -> bool {
     let empty = i.running_summary.trim().is_empty() && i.lines.trim().is_empty() && i.chat.trim().is_empty();
     let off = crate::condense::utc_offset_secs();
@@ -498,7 +501,12 @@ pub fn store(c: &Connection, id: i64, i: &Input, final_: bool, summarise: &dyn F
             }
             Err(e) => {
                 crate::diag::event("memory", json!({"action": "summarise_error", "err": e, "sessions": 0, "ms": 0}));
-                body = if i.running_summary.trim().is_empty() { "(Summary unavailable: it could not be generated.)".into() } else { i.running_summary.trim().to_string() };
+                let kept: String = c.query_row("SELECT summary FROM sessions WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or_default();
+                if !kept.is_empty() && !kept.contains(UNAVAILABLE) {
+                    let _ = c.execute("UPDATE sessions SET ended_at = ?2, updated_at = ?3 WHERE id = ?1", params![id, if final_ { Some(i.ended as i64) } else { None }, i.ended as i64]);
+                    return true;
+                }
+                body = if i.running_summary.trim().is_empty() { UNAVAILABLE.into() } else { i.running_summary.trim().to_string() };
             }
         }
     }
@@ -534,8 +542,62 @@ struct Tracker {
     active: Option<Active>,
     off_since: Option<Instant>,
     last_purge: Option<Instant>,
+    /// the retention setting the last purge used
+    last_days: u32,
 }
-static TR: Mutex<Tracker> = Mutex::new(Tracker { active: None, off_since: None, last_purge: None });
+static TR: Mutex<Tracker> = Mutex::new(Tracker { active: None, off_since: None, last_purge: None, last_days: 0 });
+static STATE: std::sync::OnceLock<Arc<AppState>> = std::sync::OnceLock::new();
+
+/// A finished session whose summary could not be generated. Held in memory only (it carries transcript lines,
+/// which are never written to disk) and retried while the app runs.
+struct Retry {
+    id: i64,
+    input: Input,
+    tries: u32,
+    at: Instant,
+}
+static RETRY: Mutex<Vec<Retry>> = Mutex::new(Vec::new());
+const RETRY_EVERY: Duration = Duration::from_secs(900);
+const RETRY_TRIES: u32 = 8;
+const RETRY_KEEP: usize = 5;
+
+fn queue_retry(r: Retry) {
+    let mut q = RETRY.lock();
+    q.push(r);
+    while q.len() > RETRY_KEEP {
+        q.remove(0);
+    }
+}
+
+/// `store`, also saying whether the summariser failed.
+fn store_tracked(c: &Connection, id: i64, i: &Input, final_: bool, summarise: &dyn Fn(&str) -> Result<String, String>) -> (bool, bool) {
+    let failed = std::cell::Cell::new(false);
+    let stored = store(c, id, i, final_, &|p: &str| {
+        let r = summarise(p);
+        failed.set(r.is_err());
+        r
+    });
+    (stored, failed.get())
+}
+
+fn retry_failed(st: &Arc<AppState>) {
+    let due = {
+        let mut q = RETRY.lock();
+        q.iter().position(|r| r.at.elapsed() >= RETRY_EVERY).map(|i| q.remove(i))
+    };
+    let Some(mut r) = due else { return };
+    let Ok(c) = open() else { return queue_retry(r) };
+    // the session may have been deleted (and its id reused) since
+    if c.query_row("SELECT 1 FROM sessions WHERE id = ?1 AND started_at = ?2", params![r.id, r.input.started as i64], |_| Ok(())).is_err() {
+        return;
+    }
+    let (_, failed) = store_tracked(&c, r.id, &r.input, true, &summariser(st, 30));
+    r.tries += 1;
+    if failed && r.tries < RETRY_TRIES {
+        r.at = Instant::now();
+        queue_retry(r);
+    }
+}
 
 fn enabled(st: &AppState) -> (bool, u32) {
     let s = st.settings.lock();
@@ -548,14 +610,15 @@ pub fn sense_changed(st: &Arc<AppState>) {
     let f = *st.flags.lock();
     let any = f.mic || f.sys || f.screen || f.camera || f.files;
     let mut tr = TR.lock();
-    if !on {
-        tr.active = None;
-        return;
-    }
+    // tracked with memory off too: the idle end also clears the transcript and chat
     if any {
         tr.off_since = None;
     } else if tr.off_since.is_none() {
         tr.off_since = Some(Instant::now());
+    }
+    if !on {
+        tr.active = None;
+        return;
     }
     if tr.active.is_none() && (f.mic || f.sys || f.screen) {
         let t = now();
@@ -646,18 +709,16 @@ pub fn end_session(st: &Arc<AppState>, timeout_s: u64) {
     let input = gather(st, &a, now()); // includes the chat Q&A in the summary prompt
     let qa = crate::thread::qa(st);
     crate::thread::clear(st); // the chat ends with the session (its Q&A is stored below)
-    let stored = match open() {
-        Ok(c) => {
-            let ok = store(&c, a.id, &input, true, &summariser(st, timeout_s));
-            if enabled(st).0 {
-                save_chat_rows(&c, a.id, &qa);
-            }
-            crate::diag::event("memory", json!({"action": if ok { "session_end" } else { "session_empty" }, "sessions": count(&c), "ms": t0.elapsed().as_millis()}));
-            ok
+    if let Ok(c) = open() {
+        let (ok, failed) = store_tracked(&c, a.id, &input, true, &summariser(st, timeout_s));
+        if enabled(st).0 {
+            save_chat_rows(&c, a.id, &qa);
         }
-        Err(_) => false,
-    };
-    let _ = stored;
+        crate::diag::event("memory", json!({"action": if ok { "session_end" } else { "session_empty" }, "sessions": count(&c), "ms": t0.elapsed().as_millis()}));
+        if failed {
+            queue_retry(Retry { id: a.id, input, tries: 0, at: Instant::now() });
+        }
+    }
     let f = *st.flags.lock();
     if !(f.mic || f.sys || f.screen || f.camera || f.files) {
         let mut t = st.transcript.lock();
@@ -698,33 +759,63 @@ fn fix_orphans_except_live(c: &Connection) {
     }
 }
 
-fn tick(st: &Arc<AppState>) {
-    let (on, days) = enabled(st);
-    if !on {
-        TR.lock().active = None;
+/// Nothing being answered, and no chat turn for as long as the idle limit: typing counts as activity.
+fn chat_quiet(st: &Arc<AppState>) -> bool {
+    !crate::ask::in_flight()
+        && !crate::thread::awaiting_answer(st)
+        && crate::thread::last_ts(st).map_or(true, |t| crate::thread::now_ms().saturating_sub(t) >= IDLE_END.as_millis() as u64)
+}
+
+/// Senses off and chat quiet for the idle limit: end the session, or with none just drop what is in memory.
+fn end_idle(st: &Arc<AppState>) {
+    if TR.lock().active.is_some() {
+        end_session(st, 60);
         return;
     }
+    crate::thread::save_and_clear(st); // saves only when memory is on
+    st.transcript.lock().clear();
+    st.summary.lock().clear();
+}
+
+fn tick(st: &Arc<AppState>) {
+    let (on, days) = enabled(st);
     let f = *st.flags.lock();
-    if f.mic || f.sys || f.screen || f.camera || f.files {
+    let any = f.mic || f.sys || f.screen || f.camera || f.files;
+    if on && any {
         sense_changed(st); // starts a session after "forget everything" or a failed open
     }
     let (idle_over, snap_due, purge_due) = {
         let mut tr = TR.lock();
-        let idle = tr.off_since.map(|t| t.elapsed() >= IDLE_END).unwrap_or(false) && tr.active.is_some();
+        if !on {
+            tr.active = None;
+        }
+        if any {
+            tr.off_since = None;
+        } else if tr.off_since.is_none() {
+            tr.off_since = Some(Instant::now());
+        }
+        let idle = tr.off_since.map(|t| t.elapsed() >= IDLE_END).unwrap_or(false);
         let snap = tr.active.as_ref().map(|a| a.last_snap.elapsed() >= SNAPSHOT_EVERY).unwrap_or(false);
-        let purge = tr.last_purge.map(|t| t.elapsed() >= DAILY).unwrap_or(true);
+        // retention applies to what is already stored, whether or not memory is on now
+        let purge = tr.last_purge.map(|t| t.elapsed() >= DAILY).unwrap_or(true) || tr.last_days != days;
         if purge {
             tr.last_purge = Some(Instant::now());
+            tr.last_days = days;
         }
         (idle, snap, purge)
     };
-    if idle_over {
-        end_session(st, 60);
+    if idle_over && chat_quiet(st) {
+        end_idle(st);
     } else if snap_due {
         snapshot(st);
     }
     if purge_due {
         housekeeping(days);
+    }
+    if on {
+        retry_failed(st);
+    } else {
+        RETRY.lock().clear();
     }
 }
 
@@ -737,10 +828,13 @@ pub fn shutdown(st: &Arc<AppState>) {
 
 /// Starts the (tiny, mostly sleeping) session ticker. Startup cleanup runs here, synchronously, only if the file exists.
 pub fn spawn(st: Arc<AppState>) {
-    let (on, days) = enabled(&st);
-    if on {
-        housekeeping(days);
-        TR.lock().last_purge = Some(Instant::now());
+    let _ = STATE.set(st.clone());
+    let (_, days) = enabled(&st);
+    housekeeping(days);
+    {
+        let mut tr = TR.lock();
+        tr.last_purge = Some(Instant::now());
+        tr.last_days = days;
     }
     let _ = std::thread::Builder::new().name("memory".into()).stack_size(1 << 20).spawn(move || loop {
         std::thread::sleep(Duration::from_secs(30));
@@ -768,14 +862,25 @@ pub fn memory_delete(id: i64) -> Result<(), String> {
     let c = open_existing().ok_or("no memory yet")?;
     c.execute("DELETE FROM sessions WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
     let _ = c.execute("DELETE FROM chats WHERE session_id = ?1", params![id]);
+    *INDEX_CACHE.lock() = None;
+    RETRY.lock().retain(|r| r.id != id);
     crate::diag::event("memory", json!({"action": "delete_one", "sessions": count(&c), "ms": 0}));
     Ok(())
 }
 
-/// Forget everything: drop the live session and delete the database file (no free pages left behind).
+/// Forget everything: drop the live session, the chat and transcript held in memory, and delete the database
+/// file (no free pages left behind).
 #[tauri::command]
 pub fn memory_forget_all() -> Result<(), String> {
     TR.lock().active = None;
+    RETRY.lock().clear();
+    *INDEX_CACHE.lock() = None;
+    if let Some(st) = STATE.get() {
+        crate::ask::cancel();
+        crate::thread::clear(st);
+        st.transcript.lock().clear();
+        st.summary.lock().clear();
+    }
     if let Some(p) = db_path() {
         for ext in ["", "-journal", "-wal", "-shm"] {
             let f = PathBuf::from(format!("{}{ext}", p.display()));
@@ -1005,6 +1110,11 @@ mod tests {
         assert!(store(&c, id2, &input("- running point", "[14:02:00 Me] x"), true, &fail));
         let s2: String = c.query_row("SELECT summary FROM sessions WHERE id=?1", params![id2], |r| r.get(0)).unwrap();
         assert!(s2.contains("- running point"));
+
+        // a failed final summary keeps what an earlier one stored
+        assert_eq!(store_tracked(&c, id, &input("- later", "[14:04:00 Me] z"), true, &fail), (true, true));
+        let kept: String = c.query_row("SELECT summary FROM sessions WHERE id=?1", params![id], |r| r.get(0)).unwrap();
+        assert!(kept.contains("revised budget") && !kept.contains("- later"));
 
         // snapshot keeps the session open (ended_at NULL)
         let id3 = c.execute("INSERT INTO sessions(started_at, updated_at) VALUES (3, 3)", []).map(|_| c.last_insert_rowid()).unwrap();

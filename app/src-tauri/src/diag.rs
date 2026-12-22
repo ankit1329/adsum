@@ -62,12 +62,22 @@ pub fn dev_on() -> bool {
 }
 
 /// Metadata event. Always goes to the in-memory ring; to disk only when debug is on. Never put content in here.
-pub fn event(kind: &str, fields: Value) {
+pub fn event(kind: &str, mut fields: Value) {
+    // file errors quote the name that was looked for; names are content, not metadata
+    if kind == "file" {
+        if let Some(e) = fields.get("err").and_then(|e| e.as_str()).map(without_quoted) {
+            fields["err"] = json!(e);
+        }
+    }
     let line = build(kind, fields);
     ring_push(line.clone());
     if debug_on() {
         send(Msg::Line { content: false, line });
     }
+}
+
+fn without_quoted(s: &str) -> String {
+    s.split('"').enumerate().map(|(i, part)| if i % 2 == 1 { "<name>" } else { part }).collect::<Vec<_>>().join("\"")
 }
 
 /// Like `event`, but at most once per `every_ms` per kind (for noisy sources).
@@ -682,10 +692,13 @@ pub fn export_diagnostics(st: tauri::State<Arc<AppState>>, content: bool, dev: b
     let (settings, models) = {
         let mut s = serde_json::to_value(&*st.settings.lock()).unwrap_or_default();
         if !content {
-            for k in ["user_name", "glossary", "block_list"] {
+            for k in ["user_name", "assistant_name", "glossary", "block_list"] {
                 if let Some(x) = s.get(k).and_then(|x| x.as_str()).map(|x| x.chars().count()) {
                     s[k] = json!(format!("<{x} chars, not included>"));
                 }
+            }
+            if let Some(n) = s.get("quick_actions").and_then(|x| x.as_array()).map(|a| a.len()) {
+                s["quick_actions"] = json!(format!("<{n} prompts, not included>"));
             }
         }
         let m: Vec<String> = crate::stt::models_dir()

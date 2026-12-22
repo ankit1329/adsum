@@ -5,7 +5,7 @@ use sherpa_onnx::{
     OnlineRecognizerConfig,
 };
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -318,11 +318,13 @@ pub fn spawn_segmenter_timed(
             let (mut in_speech, mut sil, mut nframes, mut tick) = (false, 0usize, 0usize, 0u32);
             let mut noise = 0.003f32;
             let mut snr = Snr::new();
-            let flush = |seg: &mut Vec<f32>| {
+            // the model in use when speech started: still there for the last utterance if audio is switched off
+            let mut held: Option<Arc<Stt>> = None;
+            let flush = |seg: &mut Vec<f32>, held: Option<Arc<Stt>>| {
                 if seg.len() > 16_000 / 3 {
                     let end = std::time::Instant::now();
                     let start = end.checked_sub(std::time::Duration::from_secs_f32(seg.len() as f32 / 16_000.0)).unwrap_or(end);
-                    let cur = slot.lock().clone();
+                    let cur = slot.lock().clone().or(held);
                     let dur = seg.len() as f32 / 16_000.0;
                     if crate::diag::dev_on() {
                         crate::diag::dev_blob(&format!("audio-{who}"), "wav", &crate::diag::wav16(seg));
@@ -342,7 +344,27 @@ pub fn spawn_segmenter_timed(
                 }
                 seg.clear();
             };
-            while let Ok(chunk) = rx.recv() {
+            loop {
+                let chunk = if in_speech {
+                    match rx.recv_timeout(std::time::Duration::from_millis(700)) {
+                        Ok(c) => c,
+                        // loopback sends nothing while the PC is silent: end the utterance anyway
+                        Err(RecvTimeoutError::Timeout) => {
+                            flush(&mut seg, held.take());
+                            in_speech = false;
+                            sil = 0;
+                            nframes = 0;
+                            pending.clear();
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    }
+                };
                 pending.extend(chunk);
                 while pending.len() >= FRAME {
                     let f: Vec<f32> = pending.drain(..FRAME).collect();
@@ -360,6 +382,7 @@ pub fn spawn_segmenter_timed(
                     if rms > thr {
                         if !in_speech {
                             in_speech = true;
+                            held = slot.lock().clone();
                             crate::diag::event("vad_start", serde_json::json!({"who": who}));
                             for p in preroll.drain(..) {
                                 seg.extend(p);
@@ -382,7 +405,7 @@ pub fn spawn_segmenter_timed(
                         }
                     }
                     if in_speech && (sil >= if nframes > SOFT_FRAMES { 7 } else { END_SILENCE } || nframes >= MAX_FRAMES) {
-                        flush(&mut seg);
+                        flush(&mut seg, held.take());
                         in_speech = false;
                         sil = 0;
                         nframes = 0;
@@ -390,7 +413,7 @@ pub fn spawn_segmenter_timed(
                 }
             }
             if in_speech {
-                flush(&mut seg);
+                flush(&mut seg, held.take());
             }
         })
         .ok();

@@ -1,6 +1,7 @@
 // Dev-only: lets `npm run dev` render the surface and Settings in a plain browser for design work.
 // Installs a fake Tauri bridge when there is none. Vite drops this whole block from production builds.
-// URL params: ?bg=dark|light|photo  ?open=1  ?chat=1 (seed a conversation)  ?audio=1  ?hint=1  ?nokey=1
+// URL params: ?bg=dark|light|photo  ?open=1  ?chat=1 (seed a conversation)  ?audio=1  ?hint=1  ?nokey=1  ?notice=1
+// From the console: __mock.emit("notice", { text: "...", error: true })
 type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
 const W = window as Any;
 if (import.meta.env.DEV && !W.__TAURI_INTERNALS__) {
@@ -27,10 +28,23 @@ if (import.meta.env.DEV && !W.__TAURI_INTERNALS__) {
       ]
     : [];
   const emit = (event: string, payload: unknown) => (subs.get(event) || []).forEach((id) => cbs.get(id)?.({ event, id: 0, payload }));
-  const files: Any[] = qs.has("files") ? [{ name: "Q4-plan.pdf", path: "C:/x/Q4-plan.pdf", kind: "pdf", size: 820000, excerpt: true, pinned: true, tokens: 7400, image: false }] : [];
+  const files: Any[] = qs.has("files") ? [{ name: "Q4-plan.pdf", path: "C:/x/Q4-plan.pdf", kind: "pdf", size: 820000, text: true, excerpt: true, pinned: true, tokens: 7400, image: false }] : [];
+  st.files = [...files];
   const ANSWER =
     "Here's what I picked up from the call and your screen:\n\n**Decisions**\n\n- Ship the *orb redesign* behind a flag on **Friday**\n- Priya owns the rollout checklist\n- Budget stays at `$40` a month for the pilot\n\n**Next steps**\n\n1. Draft the release note\n2. Book a 15-minute review with design\n3. Re-run the latency test on the new build\n\nThe query you had open counts active users per day:\n\n```sql\nSELECT day, COUNT(DISTINCT user_id) AS active\nFROM events\nGROUP BY day\nORDER BY day DESC;\n```\n\nWant me to turn this into an email to the team?\n\nFollow-ups: Draft the email to the team | What is the latency target? | Who reviews the release note?";
+  let inFlight = false;
+  let cancelled = false;
   async function ask(a: Any) {
+    if (inFlight) throw "Still answering the last question";
+    inFlight = true;
+    cancelled = false;
+    try {
+      return await answer(a);
+    } finally {
+      inFlight = false;
+    }
+  }
+  async function answer(a: Any) {
     const q = a.question as string;
     await new Promise((r) => setTimeout(r, 200));
     if (/fail/.test(q)) throw "Mock failure: the API returned 529 (overloaded). Try again in a moment.";
@@ -45,17 +59,36 @@ if (import.meta.env.DEV && !W.__TAURI_INTERNALS__) {
       await new Promise((r) => setTimeout(r, 1500));
     } else await new Promise((r) => setTimeout(r, 500));
     const text = /short/.test(q) ? "Sure, **42** is the answer." : ANSWER;
-    for (let i = 0; i < text.length; ) {
-      const n = 3 + ((i * 7) % 9);
-      emit("answer_delta", { turn_id: id, text: text.slice(i, i + n) });
-      i += n;
+    let got = 0;
+    while (got < text.length && !cancelled) {
+      const n = 3 + ((got * 7) % 9);
+      emit("answer_delta", { turn_id: id, text: text.slice(got, got + n) });
+      got += n;
       await new Promise((r) => setTimeout(r, 33));
     }
-    thread = thread.map((t) => (t.ts === id ? { ...t, text, notes: "mock answer; screen text: UI Automation 1840 chars" } : t));
+    const final = text.slice(0, got);
+    if (!final) {
+      thread = thread.filter((t) => t.ts !== id);
+      emit("thread", thread);
+      throw "Stopped";
+    }
+    thread = thread.map((t) => (t.ts === id ? { ...t, text: final, notes: "mock answer; screen text: UI Automation 1840 chars" } : t));
     emit("thread", thread);
     emit("answer_done", { turn_id: id });
-    return { answer: text, input_tokens: 4120, output_tokens: 186, cost_usd: 0.0041, ms: 2600, model: "mock", notes: [], usage: st.usage };
+    return { answer: final, input_tokens: 4120, output_tokens: 186, cost_usd: 0.0041, ms: 2600, model: "mock", notes: [], usage: st.usage };
   }
+  const hotkeys = () => [
+    { id: "main", label: "Summon / focus Adsum (again: back to your previous window)", default: "Ctrl+Alt+A", value: "Ctrl+Alt+A", registered: true },
+    { id: "pause", label: "Pause / resume all senses", default: "Ctrl+Alt+P", value: "Ctrl+Alt+P", registered: true },
+    { id: "mic", label: "Toggle microphone", default: "Ctrl+Alt+1", value: "Ctrl+Alt+1", registered: false },
+  ];
+  const addFiles = (names: string[]) => {
+    for (const name of names) files.push({ name, path: `C:/x/${name}`, kind: name.split(".").pop() ?? "", size: 24000, text: !name.endsWith(".zip"), truncated: false, excerpt: false, pinned: false, tokens: 900, image: false });
+    files.splice(0, Math.max(0, files.length - 5));
+    st.files = [...files];
+    return st.files;
+  };
+  const pinned: Record<string, boolean> = {};
   const items = [
     { kind: "chat", id: 1, ts: now / 1000 - 3600, last: now / 1000 - 3500, turns: 4, title: "How do I rotate the API key safely?", snippet: "Create the new key first, update the vault, then revoke the old one…", session: "" },
     { kind: "session", id: 7, ts: now / 1000 - 90000, last: now / 1000 - 87000, title: "Weekly product sync", snippet: "Decisions: ship on Friday; Priya owns the checklist", people: "Priya, Daniel" },
@@ -78,6 +111,22 @@ if (import.meta.env.DEV && !W.__TAURI_INTERNALS__) {
       key: st.key,
     }),
     ask,
+    cancel_ask: () => void (cancelled = true),
+    add_files: (a) => addFiles((a.paths as string[]).map((p) => p.split(/[\\/]/).pop() ?? p)),
+    pick_files: () => addFiles(["notes.md"]),
+    open_url: (a) => void window.open(a.url, "_blank", "noopener"),
+    take_notices: () => (qs.has("notice") ? [{ text: "Ctrl+Alt+1 could not be registered: another app uses it.", error: true }] : []),
+    insert_target: () => "Code",
+    insert_into_app: () => null,
+    resume_set: () => [],
+    suspend_hotkeys: () => null,
+    autopilot_state: () => Object.fromEntries(Object.keys(st.flags).map((k) => [k, { on: st.flags[k], by_auto: false, pinned: !!pinned[k], reason: "", usd_per_hour: 0 }])),
+    autopilot_pin: (a) => void (pinned[a.sense] = a.pinned),
+    set_setting: (a) => {
+      st.settings[a.key] = a.value;
+      emit("state", st);
+    },
+    save_key: () => void (st.key = true),
     set_sense: (a) => {
       st.flags[a.name] = a.on;
       setTimeout(() => emit("state", st), 50);
@@ -89,11 +138,7 @@ if (import.meta.env.DEV && !W.__TAURI_INTERNALS__) {
     chat_list: () => ({ items, total: items.length }),
     chat_get: (a) => ({ kind: a.kind, id: a.id, turns: [{ role: "user", text: "How do I rotate the API key safely?" }, { role: "assistant", text: "1. Create the new key\n2. Update the vault\n3. Revoke the old key" }] }),
     get_hint: () => (qs.has("hint") ? { source: "meeting", senses: ["mic", "sys"], text: "Teams call detected. Turn on audio so I can follow along?" } : null),
-    hotkey_table: () => [
-      { id: "main", label: "Summon / focus Adsum (again: back to your previous window)", default: "Ctrl+Alt+A", value: "Ctrl+Alt+A", registered: true },
-      { id: "pause", label: "Pause / resume all senses", default: "Ctrl+Alt+P", value: "Ctrl+Alt+P", registered: true },
-      { id: "mic", label: "Toggle microphone", default: "Ctrl+Alt+1", value: "Ctrl+Alt+1", registered: false },
-    ],
+    hotkey_table: hotkeys,
     memory_info: () => ({ count: 2, sessions: [{ id: 7, started: now / 1000 - 90000, title: "Weekly product sync", people: "Priya, Daniel" }] }),
     diag_info: () => ({ debug: false, content: false, dev: false, dir: null }),
     diag_sizes: () => ({ metadata: 120000, content: 0, dev: 0 }),

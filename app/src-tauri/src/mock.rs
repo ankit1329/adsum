@@ -37,7 +37,7 @@ pub fn ask(app: &AppHandle, st: &Arc<AppState>, question: &str) -> Option<Result
         return Some(Err("Mock failure: the API returned 529 (overloaded). Try again in a moment.".into()));
     }
     let hist = crate::thread::user_hist("", question);
-    crate::thread::push(st, "user", question.to_string(), None, hist);
+    let user_id = crate::thread::push(st, "user", question.to_string(), None, hist);
     let turn_id = crate::thread::push(st, "assistant", String::new(), None, String::new());
     let lq = question.to_lowercase();
     if lq.contains("yesterday") || lq.contains("remember") || lq.contains("last week") {
@@ -50,7 +50,7 @@ pub fn ask(app: &AppHandle, st: &Arc<AppState>, question: &str) -> Option<Result
     let chars: Vec<char> = text.chars().collect();
     let mut acc = String::new();
     let mut i = 0;
-    while i < chars.len() {
+    while i < chars.len() && !crate::ask::cancelled() {
         let n = 3 + (i * 7 % 9);
         let chunk: String = chars[i..(i + n).min(chars.len())].iter().collect();
         i += n;
@@ -59,7 +59,17 @@ pub fn ask(app: &AppHandle, st: &Arc<AppState>, question: &str) -> Option<Result
         let _ = app.emit("answer_delta", json!({"turn_id": turn_id, "text": chunk}));
         std::thread::sleep(Duration::from_millis(33));
     }
-    let notes = vec!["mock answer".to_string(), "screen text: UI Automation 1840 chars".to_string()];
+    let mut notes = vec!["mock answer".to_string(), "screen text: UI Automation 1840 chars".to_string()];
+    if crate::ask::cancelled() {
+        if acc.is_empty() {
+            crate::thread::remove(st, turn_id);
+            crate::thread::remove(st, user_id);
+            crate::thread::emit(st);
+            let _ = app.emit("answer_done", json!({"turn_id": turn_id}));
+            return Some(Err("Stopped".into()));
+        }
+        notes.push("stopped".into());
+    }
     crate::thread::set_text(st, turn_id, &acc, Some(notes.join("; ")));
     crate::thread::emit(st);
     let _ = app.emit("answer_done", json!({"turn_id": turn_id}));

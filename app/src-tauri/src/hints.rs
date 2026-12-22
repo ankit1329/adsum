@@ -314,8 +314,18 @@ pub fn apply(app: &AppHandle, st: &Arc<AppState>) {
     let (enabled, _) = cfg_of(st);
     let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     if !enabled {
-        *ENG.lock() = None;
+        let owned = ENG.lock().take().map(|e| e.owned()).unwrap_or_default();
+        crate::autopilot::disable();
         publish(app, None);
+        // nothing would ever release what auto mode started: turn it off now
+        if !owned.is_empty() {
+            let (app, st) = (app.clone(), st.clone());
+            std::thread::spawn(move || {
+                for s in owned {
+                    let _ = crate::apply_sense(&app, &st, s, false);
+                }
+            });
+        }
         return;
     }
     {
@@ -364,10 +374,12 @@ pub fn apply(app: &AppHandle, st: &Arc<AppState>) {
                         let (app2, st2) = (app.clone(), st.clone());
                         // may load/unload the speech model: keep it off the polling thread
                         std::thread::spawn(move || {
-                            if crate::apply_sense(&app2, &st2, s, on).is_err() && on {
+                            let r = crate::apply_sense(&app2, &st2, s, on);
+                            if let (Err(err), true) = (r, on) {
                                 if let Some(e) = ENG.lock().as_mut() {
                                     e.failed(s);
                                 }
+                                crate::panel::notice(&app2, format!("Auto mode could not start {}: {err}", sense_label(s)), true);
                             }
                         });
                     }

@@ -816,8 +816,8 @@ fn worker(gen: u64) {
             ensure_glow(gen);
         }
         notify();
-        // adaptive pace: never spend more than ~half the time reading
-        sleep_while(gen, Duration::from_millis((read_ms as u64 * 2).clamp(500, 3000)));
+        // adaptive pace: never spend more than ~a third of the time reading
+        sleep_while(gen, Duration::from_millis((read_ms as u64 * 2).clamp(1000, 3000)));
     }
 }
 

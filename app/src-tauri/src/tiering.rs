@@ -155,14 +155,47 @@ impl Settings {
         crate::stt::models_dir().and_then(|d| d.parent().map(|p| p.join("settings.json")))
     }
     pub fn load() -> Self {
-        Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let Some(p) = Self::path() else { return Self::default() };
+        let Ok(s) = std::fs::read_to_string(&p) else { return Self::default() };
+        serde_json::from_str(&s).unwrap_or_else(|_| {
+            let _ = std::fs::write(p.with_extension("json.bad"), &s); // keep what the user had before defaults replace it
+            Self::default()
+        })
     }
     pub fn save(&self) {
         if let Some(p) = Self::path() {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(p, serde_json::to_string(self).unwrap_or_default());
+            let _ = write_atomic(&p, &serde_json::to_string(self).unwrap_or_default());
         }
+    }
+}
+
+/// Replace a file in one step (write beside it, then rename over it), so a crash never leaves half a file.
+pub fn write_atomic(p: &std::path::Path, data: &str) -> std::io::Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = p.with_extension(format!("{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::write(&tmp, data)?;
+    if std::fs::rename(&tmp, p).is_err() {
+        // something holds the target open: write in place rather than lose the update
+        let r = std::fs::write(p, data);
+        let _ = std::fs::remove_file(&tmp);
+        return r;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod write_tests {
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp_file() {
+        let d = std::env::temp_dir().join(format!("adsum-atomic-{}", std::process::id()));
+        let p = d.join("x.json");
+        super::write_atomic(&p, "one").unwrap();
+        super::write_atomic(&p, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
     }
 }

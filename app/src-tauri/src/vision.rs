@@ -23,13 +23,15 @@ impl Frame {
     }
 }
 
-/// Topmost visible, non-minimised, titled window that is not ours.
+/// The window in use (foreground); when that is ours or unusable, the topmost visible, non-minimised, titled
+/// window that is not ours. (Z-order alone picks always-on-top overlays.)
 pub fn pick_window() -> Result<xcap::Window, String> {
     let me = std::process::id();
-    xcap::Window::all()
+    let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as usize as u32;
+    let mut usable: Vec<xcap::Window> = xcap::Window::all()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .find(|w| {
+        .filter(|w| {
             w.process_id() != me
                 && !w.is_minimized()
                 && !w.title().is_empty()
@@ -37,7 +39,12 @@ pub fn pick_window() -> Result<xcap::Window, String> {
                 && w.width() > 100
                 && w.height() > 100
         })
-        .ok_or_else(|| "no foreground window found".to_string())
+        .collect();
+    if usable.is_empty() {
+        return Err("no foreground window found".into());
+    }
+    let i = usable.iter().position(|w| w.id() == fg).unwrap_or(0);
+    Ok(usable.swap_remove(i))
 }
 
 pub fn capture_foreground() -> Result<(RgbaImage, String, String), String> {

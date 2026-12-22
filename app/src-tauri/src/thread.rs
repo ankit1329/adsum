@@ -38,6 +38,8 @@ pub struct Entry {
     pub hist: String,
     /// Folded into `ThreadState::summary` (still shown in the UI, no longer sent verbatim).
     pub folded: bool,
+    /// Loaded from memory.db ("continue this chat"): already stored, so never saved or summarised again.
+    pub stored: bool,
 }
 
 #[derive(Default, Debug)]
@@ -81,10 +83,24 @@ pub fn clear(st: &Arc<AppState>) {
     emit(st);
 }
 
-/// Text-only Q&A of the current thread (ts ms, role, text); never images; skips empty (pending) turns.
-/// The "Follow-ups: …" footer is UI-only and is stripped here.
+/// Text-only Q&A of the current thread (ts ms, role, text); never images; skips empty (pending) turns and turns
+/// that are already stored. The "Follow-ups: …" footer is UI-only and is stripped here.
 pub fn qa(st: &Arc<AppState>) -> Vec<(u64, String, String)> {
-    st.thread.lock().entries.iter().filter(|e| !e.turn.text.trim().is_empty()).map(|e| (e.turn.ts, e.turn.role.clone(), strip_followups(&e.turn.text))).collect()
+    qa_of(&st.thread.lock())
+}
+
+fn qa_of(t: &ThreadState) -> Vec<(u64, String, String)> {
+    t.entries.iter().filter(|e| !e.stored && !e.turn.text.trim().is_empty()).map(|e| (e.turn.ts, e.turn.role.clone(), strip_followups(&e.turn.text))).collect()
+}
+
+/// A question is in the thread and its answer turn is not there yet (the senses are still being gathered).
+pub fn awaiting_answer(st: &Arc<AppState>) -> bool {
+    st.thread.lock().entries.last().map(|e| e.turn.role == "user").unwrap_or(false)
+}
+
+/// When the newest turn (stored ones included) was added, if the thread has any.
+pub fn last_ts(st: &Arc<AppState>) -> Option<u64> {
+    st.thread.lock().entries.last().map(|e| e.turn.ts)
 }
 
 /// Remove a trailing "Follow-ups: q1 | q2 | q3" line (also "**Follow-ups:**", "Suggested follow-ups:"),
@@ -258,10 +274,19 @@ pub fn fold_if_needed(st: &Arc<AppState>) {
 /// Mark the answer's pair as part of history. (Folded flag on assistant turns is informational only.)
 /// Append a turn and emit the thread; returns the turn's id (its ts, bumped to stay unique and increasing).
 pub fn push(st: &Arc<AppState>, role: &str, text: String, notes: Option<String>, hist: String) -> u64 {
+    append(st, role, text, notes, hist, false)
+}
+
+/// `push` for a turn that memory.db already holds.
+pub fn push_stored(st: &Arc<AppState>, role: &str, text: String, hist: String) -> u64 {
+    append(st, role, text, None, hist, true)
+}
+
+fn append(st: &Arc<AppState>, role: &str, text: String, notes: Option<String>, hist: String, stored: bool) -> u64 {
     let ts = {
         let mut t = st.thread.lock();
         let ts = now_ms().max(t.entries.last().map(|e| e.turn.ts + 1).unwrap_or(0));
-        t.entries.push(Entry { turn: Turn { role: role.into(), text, ts, notes }, hist, folded: false });
+        t.entries.push(Entry { turn: Turn { role: role.into(), text, ts, notes }, hist, folded: false, stored });
         ts
     };
     emit(st);
@@ -293,6 +318,7 @@ pub fn get_thread(app: AppHandle, st: tauri::State<'_, Arc<AppState>>) -> Vec<Tu
 
 #[tauri::command]
 pub fn new_chat(app: AppHandle, st: tauri::State<'_, Arc<AppState>>) {
+    crate::ask::cancel(); // an answer still streaming belongs to the chat being closed
     remember_app(&app);
     save_and_clear(&st);
 }
@@ -309,7 +335,16 @@ mod tests {
         assert_eq!(strip_followups("Plain"), "Plain");
     }
     fn e(role: &str, text: &str, hist: &str) -> Entry {
-        Entry { turn: Turn { role: role.into(), text: text.into(), ts: 1, notes: None }, hist: hist.into(), folded: false }
+        Entry { turn: Turn { role: role.into(), text: text.into(), ts: 1, notes: None }, hist: hist.into(), folded: false, stored: false }
+    }
+    #[test]
+    fn stored_turns_are_sent_but_not_saved_again() {
+        let mut t = ThreadState::default();
+        t.entries = vec![e("user", "old q", "h1"), e("assistant", "old a", ""), e("user", "new q", "h2"), e("assistant", "new a", "")];
+        t.entries[0].stored = true;
+        t.entries[1].stored = true;
+        assert_eq!(history(&t).turns.len(), 2);
+        assert_eq!(qa_of(&t).iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), vec!["new q", "new a"]);
     }
     #[test]
     fn turn_serde_shape() {

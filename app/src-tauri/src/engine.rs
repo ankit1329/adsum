@@ -45,28 +45,40 @@ fn want_tier(st: &AppState) -> Tier {
     st.settings.lock().pin().or(st.eng.lock().desired).unwrap_or(Tier::Tiny)
 }
 
+/// Tell the user when audio is on but nothing can be transcribed.
+fn warn(app: &App, text: String) {
+    if let Some(a) = app {
+        crate::panel::notice(a, text, true);
+    }
+}
+
 /// Make sure a recognizer is loaded (or being downloaded) once an audio sense is on.
+/// A running download never blocks loading a model that is already installed.
 pub(crate) fn ensure_stt(app: &App, st: &Arc<AppState>) {
     if st.slot.lock().is_some() {
         return;
     }
-    {
+    let downloading = {
         let e = st.eng.lock();
-        if e.switching || e.downloading.is_some() {
+        if e.switching {
             return;
         }
-    }
+        e.downloading
+    };
     let Some(dir) = stt::models_dir() else {
         set_status(app, st, "STT: no models folder".into());
         return;
     };
     let want = want_tier(st);
-    if let Some(p) = models::find(&dir, want) {
-        load_into_slot(app, st, p, Some(want));
-        return;
+    // the tier being downloaded may be half-extracted: leave it alone
+    if downloading != Some(want) {
+        if let Some(p) = models::find(&dir, want) {
+            load_into_slot(app, st, p, Some(want));
+            return;
+        }
     }
     let pinned = st.settings.lock().pin().is_some();
-    if let Some(p) = stt::find_model(&dir) {
+    if let Some(p) = stt::find_model(&dir).filter(|p| downloading.is_none() || models::tier_of(p) != downloading) {
         // something else is installed: use it now, fetch the pinned tier in the background
         load_into_slot(app, st, p.clone(), models::tier_of(&p));
         if pinned {
@@ -105,8 +117,16 @@ fn load_into_slot(app: &App, st: &Arc<AppState>, path: std::path::PathBuf, tier:
         }
         Err(e) => {
             crate::diag::event("stt_load_failed", serde_json::json!({"path": path.file_name().map(|n| n.to_string_lossy().into_owned()), "err": e}));
-            set_status(app, st, format!("STT load failed: {e}"))
+            set_status(app, st, format!("STT load failed: {e}"));
+            if audio_on(st) && st.slot.lock().is_none() {
+                warn(app, format!("The speech model failed to load, so nothing is being transcribed: {e}"));
+            }
         }
+    }
+    // audio went off while we were loading: don't keep a model (and its worker process) around
+    if !audio_on(st) && st.slot.lock().take().is_some() {
+        st.eng.lock().current = None;
+        set_status(app, st, "STT idle (loads when audio is on)".into());
     }
     st.eng.lock().switching = false;
     orb::trim_memory();
@@ -168,6 +188,10 @@ fn start_download(app: &App, st: &Arc<AppState>, tier: Tier) {
                 } else {
                     set_status(&app, &st, current_status(&st));
                 }
+                // e.g. the re-check model finished while the slot was empty
+                if audio_on(&st) {
+                    ensure_stt(&app, &st);
+                }
             }
             Err(e) => {
                 eprintln!("[models] {} download failed: {e}", tier.id());
@@ -175,6 +199,15 @@ fn start_download(app: &App, st: &Arc<AppState>, tier: Tier) {
                 let cur = current_status(&st);
                 let msg = if st.slot.lock().is_some() { format!("{cur} ({} download failed: {e})", tier.id()) } else { format!("Model download failed: {e}") };
                 set_status(&app, &st, msg);
+                if audio_on(&st) && st.slot.lock().is_none() {
+                    if let Some(p) = stt::models_dir().and_then(|d| stt::find_model(&d)) {
+                        // another installed model will do (loaded directly: no immediate re-download)
+                        let t = models::tier_of(&p);
+                        load_into_slot(&app, &st, p, t);
+                    } else {
+                        warn(&app, format!("The speech model download failed, so nothing is being transcribed. Turn audio off and on to retry. ({e})"));
+                    }
+                }
             }
         }
     });

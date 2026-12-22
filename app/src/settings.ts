@@ -29,7 +29,7 @@ const SECTIONS: [string, string, string, string][] = [
   ["look", "Fonts & colour", I.compose, "Fonts by role, text size and the UI accent. Brand colours (the orb and logo) never change."],
   ["budget", "Budget & usage", I.chat, "Asks stop once this month's spend reaches the budget."],
   ["privacy", "Privacy", I.key, "Apps and windows Adsum never reads, whatever senses are on."],
-  ["auto", "Auto mode", I.bolt, "Auto turns senses on when they are useful and stops them when they stop being worth it. It never touches the camera, and never stops a sense you pinned."],
+  ["auto", "Auto mode", I.bolt, "Auto stops audio it started once it stops being worth it; what it may start is set under Source hints. It never touches the camera, and never stops a sense you pinned."],
   ["hints", "Source hints", I.info, "Notice meetings and playing audio, and offer the matching senses."],
   ["memory", "Memory", I.memory, "Summaries of past sessions and your chats, kept on this PC only."],
   ["debug", "Diagnostics", I.gear, "Logs for troubleshooting. All off by default; everything stays on this PC."],
@@ -58,7 +58,6 @@ function row(label: string, sub: string, ctrl: string, cls = "") {
   return `<div class="row ${cls}"><div class="lab"><b>${label}</b>${sub ? `<small>${sub}</small>` : ""}</div>${ctrl}</div>`;
 }
 const sw = (id: string) => `<label class="sw"><input type="checkbox" id="${id}" /><i></i></label>`;
-const msgRow = `<div class="row msg" style="min-height:0;padding:0 16px"></div>`;
 function section(id: string, body: string) {
   const s = SECTIONS.find((x) => x[0] === id)!;
   return `<section id="s-${id}"><h2>${s[2]}${s[1]}</h2><p class="lead">${s[3]}</p>${body}</section>`;
@@ -92,13 +91,47 @@ function flash(id: string) {
   el.style.boxShadow = "inset 0 0 0 1.5px var(--teal)";
   setTimeout(() => (el.style.boxShadow = ""), 700);
 }
-function alertMsg(id: string, m: string) {
-  const el = $(id).closest(".grp")?.querySelector<HTMLElement>(".msg");
-  if (el) {
-    el.textContent = m;
-    el.className = "row msg err";
-    el.style.padding = "0 16px 12px";
-  }
+/** A message right under the row holding control `id`; "ok" ones fade by themselves. */
+function alertMsg(id: string, m: string, kind: "err" | "ok" = "err") {
+  clearMsg(id);
+  const at = $(id).closest<HTMLElement>(".row");
+  if (!at) return;
+  const el = document.createElement("div");
+  el.className = `msg ${kind} inline`;
+  el.dataset.for = id;
+  el.setAttribute("role", kind === "err" ? "alert" : "status");
+  el.textContent = m;
+  at.after(el);
+  if (kind === "ok") setTimeout(() => el.remove(), 2500);
+}
+function clearMsg(id: string) {
+  if (id) document.querySelectorAll(`.msg[data-for="${id}"]`).forEach((e) => e.remove());
+}
+/** Multi-line boxes also save while typing, so closing the window loses nothing. */
+function bindArea(id: string, key: string, value: (v: string) => unknown = (v) => v, savedNote: (v: string) => string = () => "Saved") {
+  let t = 0;
+  let dirty = false;
+  const save = async () => {
+    clearTimeout(t);
+    if (!dirty) return;
+    dirty = false;
+    const v = $<HTMLTextAreaElement>(id).value;
+    try {
+      await set(key, value(v));
+      alertMsg(id, savedNote(v), "ok");
+    } catch (x) {
+      dirty = true;
+      alertMsg(id, err(x));
+    }
+  };
+  const el = $(id);
+  el.addEventListener("input", () => {
+    dirty = true;
+    clearMsg(id);
+    clearTimeout(t);
+    t = window.setTimeout(save, 700);
+  });
+  el.addEventListener("blur", save);
 }
 
 // ------------------------------------------------------------------ page
@@ -111,7 +144,6 @@ $("main").innerHTML = [
       ${row("Start with Windows", "Launches Adsum quietly when you sign in (just the orb). If you move the program file, it updates the entry the next time it runs.", sw("startwin"))}
       ${row("Quick actions", "One per line. Alt+1 to Alt+6 run them from the surface; they also show as chips in a new chat.", "", "col")}
       <div class="row" style="border-top:0;padding-top:0"><textarea id="qa" rows="5" spellcheck="true"></textarea></div>
-      ${msgRow}
     </div>`,
   ),
   section(
@@ -123,7 +155,6 @@ $("main").innerHTML = [
       <div class="row" style="border-top:0;padding-top:0"><textarea id="gloss" rows="3" placeholder="Priya, Daniel, Kubernetes, OKR…"></textarea></div>
       ${row("Teams speaker detection", "Reads who is speaking from the Teams video glow when no other cue is available.", `<select id="glow" class="w120"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select>`)}
       ${row("Meeting cue log", "Diagnostics: log speaker cues to a local file.", sw("mlog"))}
-      ${msgRow}
     </div>`,
   ),
   section("shortcuts", `<div class="grp" id="hklist"></div><div class="msg" id="hkmsg"></div>`),
@@ -136,7 +167,6 @@ $("main").innerHTML = [
       ${row("Instant first open", "Keeps the ask surface loaded in the background so it opens instantly, even the first time. Uses about 200 MB of memory while idle; turn off to free it (the first open then takes a second or two).", sw("instant"))}
       ${row("Live captions beside the orb", "While audio is on and the surface is closed, the latest lines float next to the orb, then fade.", sw("captions"))}
       ${row("Surface position", `<span id="posline"></span>`, `<button class="btn ghost" id="reattach">Re-attach to orb</button>`)}
-      ${msgRow}
     </div>`,
   ),
   section(
@@ -148,7 +178,6 @@ $("main").innerHTML = [
       ${fontRow("font_caption", "Captions", "The live transcript strip.", "Priya: Okay, so it ships behind a flag.")}
       ${row("Text size", "Answers, captions and the ask box.", `<div class="slider"><input type="range" id="tscale" min="90" max="130" step="5" /><span class="val" id="tsv"></span></div>`)}
       ${row("UI accent", "Focus rings, selected chips, links and the send button. Text on it switches between ink and white for contrast.", `<div class="btns" id="accents"></div>`)}
-      ${msgRow}
     </div><datalist id="fontlist"></datalist>`,
   ),
   section(
@@ -156,7 +185,6 @@ $("main").innerHTML = [
     `<div class="grp">
       <div class="row col"><div class="stats"><div><b id="u-today">$0.00</b><small>Today</small></div><div><b id="u-month">$0.00</b><small>This month</small></div><div><b id="u-pct">0%</b><small>Of budget</small></div></div><div class="meter" id="u-meter"><i></i></div></div>
       ${row("Monthly budget (USD)", "Between $1 and $10,000.", `<input id="budget" type="number" min="1" max="10000" step="1" class="w120" />`)}
-      ${msgRow}
     </div>`,
   ),
   section(
@@ -164,7 +192,6 @@ $("main").innerHTML = [
     `<div class="grp">
       ${row("Block list", "One app or window-title pattern per line; # starts a comment. Matching windows are never read or captured.", "", "col")}
       <div class="row" style="border-top:0;padding-top:0"><textarea id="blocklist" rows="7" spellcheck="false"></textarea></div>
-      ${msgRow}
     </div>
     <div class="grp">
       <div class="row"><div class="lab"><b>Wipe all Adsum data</b><small>Removes everything Adsum stored on this PC and quits. Unused speech models and old caches already clean themselves up.</small></div><button class="btn danger" id="wipe">Wipe all data...</button></div>
@@ -175,9 +202,9 @@ $("main").innerHTML = [
     "auto",
     `<div class="grp">
       ${row("Auto mode", "Shown on the orb with a small teal badge; hover the orb to see why and to stop or pin a sense.", sw("ap_on"))}
+      <div class="row" id="ap_why" hidden><div class="lab"><small>Auto has nothing to start yet: under Source hints, set Meeting detected or Audio playing to "automatically".</small></div><button class="btn ghost" id="ap_fix">Source hints</button></div>
       ${row("How eager", "Gentle keeps senses on longer; strict stops them as soon as they stop paying off.", `<select id="ap_level" class="w200"><option value="gentle">Gentle</option><option value="balanced">Balanced</option><option value="strict">Strict</option></select>`)}
       ${row("Smart content check", "Looks at what a sense is picking up (music, silence, an idle screen) to decide if it is worth keeping. Free checks only, unless it saves more than it costs.", sw("ap_smart"))}
-      ${msgRow}
     </div>`,
   ),
   section(
@@ -186,7 +213,6 @@ $("main").innerHTML = [
       ${row("Source hints", "Only app and device metadata is checked, never content.", sw("hints"))}
       ${row("Meeting detected", "Teams, Zoom, Meet and similar.", `<select id="hint_meeting" class="w200"><option value="off">Off</option><option value="hint">Offer to turn on audio</option><option value="auto">Turn audio on and off automatically</option></select>`)}
       ${row("Audio playing", "Video or audio playing in another app.", `<select id="hint_audio" class="w200"><option value="off">Off</option><option value="hint">Offer system audio</option><option value="auto">Turn system audio on and off automatically</option></select>`)}
-      ${msgRow}
     </div>`,
   ),
   section(
@@ -194,7 +220,6 @@ $("main").innerHTML = [
     `<div class="grp">
       ${row("Remember sessions and chats", "Stores a summary per session (never raw transcript) and your chats, so you can ask about earlier days and reopen past chats.", sw("memon"))}
       ${row("Keep for", "Older sessions and chats are deleted automatically.", `<div class="slider"><input id="memdays" type="number" min="1" max="3650" class="w90" /><span>days</span></div>`)}
-      ${msgRow}
     </div>
     <div class="grp"><div class="row"><div class="lab"><b>Stored sessions</b><small id="memcount"></small></div><button class="btn danger" id="memforget">Forget everything</button></div><div class="list" id="memlist"></div></div>`,
   ),
@@ -205,9 +230,7 @@ $("main").innerHTML = [
       ${row("Debug log", "Metadata only: timings, sizes, errors. No content.", sw("dbg"))}
       ${row("Include content", "Adds transcripts, questions and answers. Auto-deleted after 7 days.", sw("dbgc"))}
       ${row("Developer mode", "Saves raw audio, frames, screen and file text and full requests. Deleted after 3 days.", sw("devm"))}
-      <div class="row"><div class="lab"><b>Logs</b><small id="logpath">Turn on the debug log to write logs.</small></div><div class="btns"><button class="btn ghost" id="openlogs">Open folder</button><button class="btn ghost" id="copypath">Copy path</button></div></div>
-      ${msgRow}
-    </div>
+      <div class="row"><div class="lab"><b>Logs</b><small id="logpath">Turn on the debug log to write logs.</small></div><div class="btns"><button class="btn ghost" id="openlogs">Open folder</button><button class="btn ghost" id="copypath">Copy path</button></div></div>    </div>
     <div class="grp" id="export">
       <div class="row col"><div class="lab"><b>Export diagnostics</b><small>A zip for a bug report. The API key is never included. Sizes are before compression.</small></div>
         <label class="chk"><input type="checkbox" checked disabled /> <span>Metadata <span class="msg" id="sz-m"></span></span></label>
@@ -223,9 +246,7 @@ $("main").innerHTML = [
     "key",
     `<div class="grp">
       ${row("Status", `<span id="keystat"></span>`, "")}
-      <div class="row"><input id="key" type="password" placeholder="sk-ant-…" style="flex:1" autocomplete="off" spellcheck="false" /><button class="btn" id="savekey">Save key</button></div>
-      ${msgRow}
-    </div>`,
+      <div class="row"><input id="key" type="password" placeholder="sk-ant-…" style="flex:1" autocomplete="off" spellcheck="false" /><button class="btn" id="savekey">Save key</button></div>    </div>`,
   ),
 ].join("");
 
@@ -256,8 +277,7 @@ async function load() {
   $<HTMLTextAreaElement>("gloss").value = s.glossary;
   $<HTMLSelectElement>("glow").value = st.meeting?.cfg?.glow ?? "auto";
   $<HTMLInputElement>("mlog").checked = !!st.meeting?.cfg?.log;
-  const inst = st.installed ?? [];
-  $("sttline").innerHTML = `${esc(st.stt)}${st.tier ? ` · using <b>${esc(st.tier)}</b>` : ""}${inst.length ? ` · installed: ${inst.map(esc).join(", ")}` : ""}`;
+  sttLine(st);
   setOpacity(s.orb_opacity ?? 90, false);
   $<HTMLInputElement>("captions").checked = s.captions !== false;
   $<HTMLInputElement>("instant").checked = (s as unknown as { instant_open?: boolean }).instant_open !== false;
@@ -284,6 +304,7 @@ async function load() {
   $<HTMLSelectElement>("ap_level").value = typeof sa.autopilot_level === "string" ? (sa.autopilot_level as string) : "balanced";
   $<HTMLInputElement>("ap_smart").checked = sa.autopilot_smart !== false;
   if (sa.autopilot === undefined) alertMsg("ap_on", "Auto mode arrives with the next core update; these controls are ready for it.");
+  autoWhy();
   applyLook(s);
   for (const k of FONT_KEYS) $<HTMLInputElement>(k).value = (s as any)[k] || "";
   fontPreviews();
@@ -293,6 +314,18 @@ async function load() {
   diagInfo();
   buildHotkeys();
   memList();
+}
+function sttLine(s: State) {
+  const inst = s.installed ?? [];
+  const el = $("sttline");
+  el.innerHTML = `${esc(s.stt)}${s.tier ? ` · using <b>${esc(s.tier)}</b>` : ""}${inst.length ? ` · installed: ${inst.map(esc).join(", ")}` : ""}`;
+  el.style.color = /failed|no models/i.test(s.stt) ? "var(--err-text)" : "";
+}
+/** Say why auto mode would do nothing. */
+function autoWhy() {
+  const on = (id: string) => $<HTMLInputElement>(id).checked;
+  const auto = (id: string) => $<HTMLSelectElement>(id).value === "auto";
+  $("ap_why").hidden = !on("ap_on") || (on("hints") && (auto("hint_meeting") || auto("hint_audio")));
 }
 function keyStat(ok: boolean) {
   $("keystat").innerHTML = ok ? `<span class="status-dot ok"></span>Saved in Windows Credential Manager` : `<span class="status-dot bad"></span>Not set: asks will not work until you add one`;
@@ -340,7 +373,11 @@ bindText("aname", "assistant_name", async (v) => {
 });
 $("tier").addEventListener("change", (e) => set("tier", (e.target as HTMLSelectElement).value).catch((x) => alertMsg("tier", err(x))));
 bindSwitch("recheck", "recheck");
-bindText("gloss", "glossary");
+bindArea("gloss", "glossary");
+// changing a control again drops its old error; capture phase, so it runs before the control saves
+$("main").addEventListener("change", (e) => clearMsg((e.target as HTMLElement).id), true);
+$("main").addEventListener("change", autoWhy);
+$("ap_fix").addEventListener("click", () => go("hints"));
 $("glow").addEventListener("change", (e) => invoke("set_meeting_setting", { key: "glow", value: (e.target as HTMLSelectElement).value }).catch((x) => alertMsg("glow", err(x))));
 $("mlog").addEventListener("change", (e) => invoke("set_meeting_setting", { key: "log", value: (e.target as HTMLInputElement).checked }).catch((x) => alertMsg("mlog", err(x))));
 
@@ -361,10 +398,8 @@ $("opacity").addEventListener("input", (e) => setOpacity(Number((e.target as HTM
 bindSwitch("captions", "captions");
 bindSwitch("instant", "instant_open");
 for (const [id, key] of [["orbidle", "orb_idle"], ["glass", "glass"]] as const) $(id).addEventListener("change", (e) => set(key, (e.target as HTMLSelectElement).value).then(() => flash(id)).catch((x) => alertMsg(id, err(x))));
-$("qa").addEventListener("change", (e) => {
-  const v = (e.target as HTMLTextAreaElement).value.split("\n").map((x) => x.trim()).filter(Boolean);
-  set("quick_actions", v).then(() => flash("qa")).catch((x) => alertMsg("qa", err(x)));
-});
+const qaLines = (v: string) => v.split("\n").map((x) => x.trim()).filter(Boolean);
+bindArea("qa", "quick_actions", qaLines, (v) => (qaLines(v).length > 6 ? "Saved. Only the first 6 lines are used." : "Saved"));
 $("reattach").addEventListener("click", async () => {
   await invoke("surface_reattach");
   posLine(false);
@@ -390,7 +425,7 @@ $("budget").addEventListener("change", async (e) => {
     alertMsg("budget", err(x));
   }
 });
-bindText("blocklist", "block_list");
+bindArea("blocklist", "block_list");
 bindSwitch("hints", "hints");
 bindSwitch("ap_on", "autopilot");
 bindSwitch("ap_smart", "autopilot_smart");
@@ -415,9 +450,23 @@ async function memList() {
     d.innerHTML = `<span class="t" title="${esc(s.people)}">${esc(s.title || "(untitled)")}</span><span class="d">${new Date(s.started * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</span>`;
     const x = document.createElement("button");
     x.className = "reset";
-    x.title = "Delete this session";
-    x.innerHTML = I.trash;
+    const disarm = () => {
+      x.classList.remove("arm");
+      x.title = "Delete this session";
+      x.setAttribute("aria-label", x.title);
+      x.innerHTML = I.trash;
+    };
+    disarm();
     x.addEventListener("click", async () => {
+      // deletes for good, chats included: ask once
+      if (!x.classList.contains("arm")) {
+        x.classList.add("arm");
+        x.textContent = "Delete session and its chats?";
+        x.title = "Click again to delete permanently";
+        x.setAttribute("aria-label", x.title);
+        setTimeout(disarm, 4000);
+        return;
+      }
       await invoke("memory_delete", { id: s.id }).catch((e) => alertMsg("memon", err(e)));
       memList();
     });
@@ -512,16 +561,26 @@ $("peek").addEventListener("click", async () => {
 sizes();
 
 // API key
-$("savekey").addEventListener("click", async () => {
+async function saveKey() {
   const k = $<HTMLInputElement>("key");
+  const v = k.value.trim();
+  if (!v) return alertMsg("key", "Paste your API key first.");
   try {
-    await invoke("save_key", { key: k.value });
+    await invoke("save_key", { key: v });
     k.value = "";
     keyStat(true);
+    // saved either way: the warning only helps with a wrong paste
+    if (v.startsWith("sk-ant-")) alertMsg("key", "Key saved.", "ok");
+    else alertMsg("key", "Saved, but Anthropic keys start with sk-ant-. If asks fail, paste the key again.");
   } catch (e) {
     alertMsg("key", err(e));
   }
+}
+$("savekey").addEventListener("click", saveKey);
+$("key").addEventListener("keydown", (e) => {
+  if ((e as KeyboardEvent).key === "Enter") saveKey();
 });
+$("key").addEventListener("input", () => clearMsg("key"));
 
 // shortcuts (rows come from the backend table, so new actions appear without UI changes)
 function combo(ev: KeyboardEvent): string | null {
@@ -538,8 +597,9 @@ function combo(ev: KeyboardEvent): string | null {
   else if (/^F\d{1,2}$/.test(c)) key = c;
   else if (c.startsWith("Arrow")) key = c.slice(5);
   else if (["Space", "Enter", "Tab", "Backspace", "Delete", "Insert", "Home", "End", "PageUp", "PageDown"].includes(c)) key = c;
-  else return "";
-  if (!mods.length) return "";
+  else return "?";
+  // Shift alone would swallow ordinary typing in every app
+  if (!ev.ctrlKey && !ev.altKey && !ev.metaKey) return "";
   return [...mods, key].join("+");
 }
 function hkMsg(t: string, kind: "" | "ok" | "err" = "") {
@@ -581,16 +641,20 @@ async function buildHotkeys() {
       box.append(d);
       if (!r.registered) bad.push(r.value);
       let before = "";
+      // while recording, the current global shortcuts are off so pressing one doesn't run it
       inp.addEventListener("focus", () => {
         before = inp.value;
         inp.classList.add("rec");
         inp.value = "Press keys…";
+        invoke("suspend_hotkeys", { on: true }).catch((e) => hkMsg(err(e), "err"));
       });
       inp.addEventListener("blur", () => {
         inp.classList.remove("rec");
         if (inp.value === "Press keys…") inp.value = before;
+        invoke("suspend_hotkeys", { on: false }).catch((e) => hkMsg(err(e), "err"));
       });
       inp.addEventListener("keydown", async (ev) => {
+        if (ev.key === "Tab" && !ev.ctrlKey && !ev.altKey && !ev.metaKey) return; // keep keyboard navigation
         ev.preventDefault();
         if (ev.key === "Escape") {
           inp.value = before;
@@ -599,7 +663,8 @@ async function buildHotkeys() {
         }
         const c = combo(ev);
         if (c === null) return;
-        if (c === "") return hkMsg("Use Ctrl, Alt or Shift together with a key.", "err");
+        if (c === "") return hkMsg("Use Ctrl or Alt (Shift is optional) together with a key.", "err");
+        if (c === "?") return hkMsg("That key can't be used. Try a letter, number, F-key, arrow or Space.", "err");
         inp.blur();
         try {
           const v = await invoke<string>("set_hotkey", { id: r.id, value: c });
@@ -709,9 +774,13 @@ async function pickAccent(v: string) {
 }
 
 listen<string>("settings-section", (e) => go(e.payload));
-listen("state", async () => {
+listen<{ stt?: string }>("state", async (e) => {
+  // model download progress shows here without waiting for get_state
+  if (st && e.payload?.stt !== undefined) sttLine(Object.assign(st, { stt: e.payload.stt }));
   const s = await invoke<State>("get_state").catch(() => null);
   if (s) {
+    st = s;
+    sttLine(s);
     showUsage(s.usage);
     posLine(s.settings.surface_free);
   }

@@ -2,6 +2,9 @@
 use serde::Serialize;
 use std::path::Path;
 
+/// The tray keeps at most this many files (lib.rs drops the oldest unpinned one).
+pub const MAX_FILES: usize = 5;
+
 #[derive(Serialize, Clone)]
 pub struct FileItem {
     pub name: String,

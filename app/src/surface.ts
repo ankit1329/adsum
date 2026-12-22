@@ -17,8 +17,12 @@ type Msg = { role: "user" | "assistant"; text: string; ts: number; notes?: strin
 type Line = { who: string; text: string; speaker?: string | null };
 type Usage = { today: number; month: number; budget: number; pct: number; exhausted?: boolean };
 type Settings = { user_name: string; assistant_name: string; captions: boolean; memory: boolean; surface_free: boolean; glass?: string; quick_actions?: string[]; [k: string]: unknown };
-type St = { flags: Flags; settings: Settings; key: boolean; usage: Usage; transcript?: Line[] };
-type FileC = { name: string; path: string; kind: string; size: number; excerpt: boolean; pinned: boolean; tokens: number; image: boolean };
+type St = { flags: Flags; settings: Settings; key: boolean; usage: Usage; transcript?: Line[]; stt?: string; files?: FileR[] };
+type FileR = { name: string; kind: string; size: number; text: boolean; truncated: boolean };
+type FileC = { name: string; path: string; kind: string; size: number; text: boolean; excerpt: boolean; pinned: boolean; tokens: number; image: boolean };
+type Action = { label: string; run: () => void };
+type Note = { text: string; bad: boolean; action?: Action };
+type Notice = { text: string; error: boolean };
 type Ctx = {
   screen: { app: string | null; title: string; blocked: boolean; tokens: number } | null;
   files: FileC[];
@@ -57,6 +61,12 @@ let ctx: Ctx | null = null;
 let hint: Hint = null;
 let lines: Line[] = [];
 let lastType = 0;
+let stt = "";
+let notes: Note[] = []; // shown in the peek layer while the surface is closed
+let noteT = 0;
+/** speech-model states the user has to know about (downloading, loading, failed) */
+const STT_BUSY = /downloading|unpacking|loading|failed|no models/i;
+const BUSY_MSG = "Still answering the last question";
 
 // ------------------------------------------------------------------ static chrome
 $("hmark").innerHTML = MARK;
@@ -71,6 +81,7 @@ $("r-back").innerHTML = I.back;
 $("r-del").innerHTML = I.trash;
 $("tr-close").innerHTML = I.close;
 $("b-tr").innerHTML = I.up;
+$("b-key").addEventListener("click", () => openSettings("key"));
 $("drop").innerHTML = `<div>${I.files}Drop to add to the context</div>`;
 
 const SENSES: [keyof Flags, string, string][] = [
@@ -96,14 +107,69 @@ const SENSES: [keyof Flags, string, string][] = [
 // ------------------------------------------------------------------ helpers
 const err = (e: unknown) => String((e as { message?: string })?.message ?? e);
 let toastT = 0;
-function toast(msg: string, bad = false) {
+function toast(msg: string, bad = false, action?: Action) {
+  if (!open) {
+    // the orb menu already shows a successful toggle
+    if (bad || action || !menuOn) peekNote({ text: msg, bad, action });
+    return;
+  }
   document.querySelectorAll(".toast").forEach((t) => t.remove());
   const t = document.createElement("div");
-  t.className = "toast" + (bad ? " err" : "");
+  t.className = "toast" + (bad ? " err" : "") + (action ? " act" : "");
+  t.setAttribute("role", bad ? "alert" : "status");
   t.textContent = msg;
+  if (action) {
+    const b = document.createElement("button");
+    b.className = "btn ghost";
+    b.textContent = action.label;
+    b.addEventListener("click", () => {
+      t.remove();
+      action.run();
+    });
+    t.append(b);
+  }
+  const ms = bad || action ? 6000 : 3300;
+  t.style.animationDuration = `${ms - 100}ms`;
   $("composer").append(t);
   clearTimeout(toastT);
-  toastT = window.setTimeout(() => t.remove(), 3300);
+  toastT = window.setTimeout(() => t.remove(), ms);
+}
+/** The surface is closed: show the message in a bubble beside the orb. */
+function peekNote(n: Note) {
+  notes = [...notes.filter((x) => x.text !== n.text), n].slice(-3);
+  renderNotes();
+  clearTimeout(noteT);
+  noteT = window.setTimeout(clearNotes, notes.some((x) => x.bad || x.action) ? 8000 : 3300);
+  updatePeek();
+}
+function clearNotes() {
+  clearTimeout(noteT);
+  notes = [];
+  updatePeek();
+}
+function renderNotes() {
+  $("ptoast").replaceChildren(
+    ...notes.map((n) => {
+      const row = document.createElement("div");
+      row.className = "qrow" + (n.bad ? " err" : "");
+      const t = document.createElement("span");
+      t.className = "t";
+      t.textContent = n.text;
+      row.append(t);
+      if (n.action) {
+        const { label, run } = n.action;
+        const b = document.createElement("button");
+        b.className = "btn";
+        b.textContent = label;
+        b.addEventListener("click", () => {
+          clearNotes();
+          run();
+        });
+        row.append(b);
+      }
+      return row;
+    }),
+  );
 }
 window.addEventListener("unhandledrejection", (e) => {
   e.preventDefault();
@@ -181,7 +247,7 @@ function setMode(m: "bar" | "chat", animate = true) {
     reportSize();
     requestAnimationFrame(() => scrollEnd(true));
   } else {
-    const toH = $("composer").offsetHeight + ($("tray").classList.contains("none") ? 0 : 32);
+    const toH = $("composer").offsetHeight + $("tray").offsetHeight;
     H.style.setProperty("--toh", `${toH}px`);
     const done = () => {
       H.classList.remove("unmorph");
@@ -219,7 +285,14 @@ function onSurface(p: { open: boolean; up?: boolean; left?: boolean; focus?: boo
     loadThread();
     loadCtx();
     renderHint();
+    // the orb menu and any bubble belong to the closed state
+    clearTimeout(menuT);
+    menuOn = false;
+    const pending = notes;
+    notes = [];
+    clearTimeout(noteT);
     updatePeek();
+    if (pending.length) toast(pending.map((n) => n.text).join(" · "), pending.some((n) => n.bad), pending.find((n) => n.action)?.action);
     reportSize();
   } else if (!p.open && open) {
     wentClosed();
@@ -261,6 +334,8 @@ function applyState(s: Partial<St>) {
   if (s.settings) settings = s.settings;
   if (s.key !== undefined) hasKey = s.key;
   if (s.usage) usage = s.usage;
+  if (s.stt !== undefined) stt = s.stt;
+  renderKey();
   $("aname").textContent = settings.assistant_name || "Adsum";
   applyGlass(settings.glass || "tint");
   applyLook(settings as Parameters<typeof applyLook>[0]);
@@ -283,22 +358,40 @@ function renderPrivacy() {
   const out: string[] = [];
   if (flags.mic || flags.sys) out.push(`<span class="pill" title="${flags.mic && flags.sys ? "Microphone and system audio" : flags.mic ? "Microphone" : "System audio"} on"><i></i>Listening</span>`);
   if (flags.camera) out.push(`<span class="pill cam" title="Camera on"><i></i>Camera</span>`);
-  if (flags.screen && !out.length) out.push(`<span class="pill paused" title="Screen sense on"><i></i>Screen</span>`);
-  p.innerHTML = out.join("");
+  if (flags.screen) out.push(`<span class="pill" title="Screen sense on"><i></i>Screen</span>`);
+  const html = out.join("");
+  if (p.innerHTML !== html) p.innerHTML = html; // unchanged: don't restart the beat on every state tick
 }
-async function toggleSense(k: keyof Flags, force?: boolean) {
+function renderKey() {
+  $("keycard").hidden = hasKey;
+  if (hasKey && errCard?.classList.contains("nokey")) {
+    errCard.remove();
+    errCard = null;
+  }
+}
+async function toggleSense(k: keyof Flags, force?: boolean): Promise<boolean> {
   const on = force ?? !flags[k];
+  const name = SENSES.find((r) => r[0] === k)![1];
   const b = document.querySelector<HTMLElement>(`.sense[data-s="${k}"]`);
   b?.classList.add("busy");
+  let ok = true;
   try {
-    if (k === "camera") await setCamera(on);
-    await invoke("set_sense", { name: k, on });
-    toast(`${SENSES.find((r) => r[0] === k)![1]} ${on ? "on" : "off"}`);
+    // Files with nothing attached: ask which files (pickFiles turns the sense on)
+    if (k === "files" && on && !(await heldFiles()).length) ok = await pickFiles();
+    else {
+      await invoke("set_sense", { name: k, on });
+      if (k === "camera") {
+        flags.camera = on;
+        ok = await syncCamera(); // reports its own failure and turns the sense back off
+      }
+      if (ok) toast(`${name} ${on ? "on" : "off"}`);
+    }
   } catch (e) {
-    toast(`Could not turn ${k} ${on ? "on" : "off"}: ${err(e)}`, true);
-    if (k === "camera") await setCamera(false).catch(() => {});
+    ok = false;
+    toast(`Could not turn ${name.toLowerCase()} ${on ? "on" : "off"}: ${err(e)}`, true);
   }
   b?.classList.remove("busy");
+  return ok;
 }
 async function pauseAll() {
   await invoke("pause_all_cmd").catch((e) => toast(err(e), true));
@@ -308,25 +401,40 @@ async function pauseAll() {
 // camera: this webview holds the stream (hotkeys / hints turn it on while closed too)
 const video = $<HTMLVideoElement>("cam");
 let stream: MediaStream | null = null;
-let camStarting = false;
-async function setCamera(on: boolean) {
-  if (on && !stream) {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
-    video.srcObject = stream;
-  } else if (!on && stream) {
-    stream.getTracks().forEach((t) => t.stop());
-    stream = null;
-    video.srcObject = null;
-  }
-  document.querySelectorAll<HTMLVideoElement>(".chip.cam video").forEach((v) => (v.srcObject = stream));
+let camPending: Promise<boolean> | null = null;
+function bindCamera(s: MediaStream | null) {
+  stream = s;
+  video.srcObject = s;
+  document.querySelectorAll<HTMLVideoElement>(".chip.cam video").forEach((v) => (v.srcObject = s));
 }
-function syncCamera() {
-  if (flags.camera && !stream && !camStarting) {
-    camStarting = true;
-    setCamera(true)
-      .catch((e) => toast(`Camera: ${err(e)}`, true))
-      .finally(() => (camStarting = false));
-  } else if (!flags.camera && stream) setCamera(false);
+/** Make the stream match flags.camera (the only owner of the stream). False: the camera could not be started. */
+function syncCamera(): Promise<boolean> {
+  if (!flags.camera) {
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+      bindCamera(null);
+    }
+    return Promise.resolve(true);
+  }
+  if (stream) return Promise.resolve(true);
+  camPending ??= navigator.mediaDevices
+    .getUserMedia({ video: { width: 640, height: 480 } })
+    .then((s) => {
+      // turned off while the camera was still starting
+      if (!flags.camera) s.getTracks().forEach((t) => t.stop());
+      else bindCamera(s);
+      return true;
+    })
+    .catch((e) => {
+      if (flags.camera) {
+        flags.camera = false;
+        toast(`Camera: ${err(e)}`, true);
+        invoke("set_sense", { name: "camera", on: false }).catch(() => {});
+      }
+      return false;
+    })
+    .finally(() => (camPending = null));
+  return camPending;
 }
 function grabCamera(): string | null {
   if (!stream || !video.videoWidth) return null;
@@ -366,6 +474,7 @@ function aiEl(m: Msg) {
   if (m.text) {
     const { text: body0, fups } = splitFollowups(m.text);
     body.innerHTML = md(body0);
+    d.dataset.text = m.text;
     if (fups.length) d.append(fupsEl(fups));
     d.append(actsEl(m));
   }
@@ -377,12 +486,18 @@ function actsEl(m: Msg) {
   const ins = document.createElement("button");
   ins.innerHTML = `${I.continue}<span>Insert</span>`;
   ins.title = "Paste into the app you were in (Ctrl+Enter)";
+  const nameTarget = async () => {
+    const to = await insertTarget();
+    if (to) ins.title = `Paste into ${to} (Ctrl+Enter)`;
+  };
+  ins.addEventListener("pointerenter", nameTarget);
+  ins.addEventListener("focus", nameTarget);
   ins.addEventListener("click", () => insertText(splitFollowups(m.text).text));
   a.append(ins);
   const copy = document.createElement("button");
   copy.innerHTML = `${I.copy}<span>Copy</span>`;
   copy.title = "Copy answer (Ctrl+Shift+C)";
-  copy.addEventListener("click", () => copyText(m.text, copy));
+  copy.addEventListener("click", () => copyText(splitFollowups(m.text).text, copy));
   a.append(copy);
   const info = meta.get(m.ts);
   if (m.notes || info) {
@@ -410,19 +525,33 @@ function actsEl(m: Msg) {
 async function copyText(t: string, btn?: HTMLElement) {
   try {
     await navigator.clipboard.writeText(t);
-    if (btn) {
+    if (!btn) toast("Copied");
+    else if (!btn.dataset.copied) {
       const old = btn.innerHTML;
+      btn.dataset.copied = "1";
       btn.innerHTML = `${I.check}<span>Copied</span>`;
-      setTimeout(() => (btn.innerHTML = old), 1400);
-    } else toast("Copied");
+      setTimeout(() => {
+        btn.innerHTML = old;
+        delete btn.dataset.copied;
+      }, 1400);
+    }
   } catch (e) {
     toast(err(e), true);
   }
 }
-thr.addEventListener("click", (e) => {
-  const b = (e.target as HTMLElement).closest<HTMLElement>("[data-copy]");
-  if (b) copyText(b.closest(".code")?.querySelector("code")?.textContent ?? "", undefined);
+// code copy buttons and links, in the live thread and in history alike
+document.addEventListener("click", (e) => {
+  const t = e.target as HTMLElement;
+  const a = t.closest("a.lnk");
+  if (a) {
+    e.preventDefault();
+    invoke("open_url", { url: a.getAttribute("href") }).catch((x) => toast(err(x), true));
+    return;
+  }
+  const b = t.closest("[data-copy]");
+  if (b) copyText(b.closest(".code")?.querySelector("code")?.textContent ?? "");
 });
+document.addEventListener("auxclick", (e) => (e.target as HTMLElement).closest("a.lnk") && e.preventDefault());
 
 function renderEmpty() {
   const hour = new Date().getHours();
@@ -510,8 +639,17 @@ function renderThread(full = false) {
   thr.querySelectorAll(".msg.ai.last").forEach((e) => e.classList.remove("last"));
   const lastAi = Array.from(thr.querySelectorAll(".msg.ai")).pop();
   lastAi?.classList.add("last");
+  if (pendingEl) thr.append(pendingEl);
   if (errCard) thr.append(errCard);
   scrollEnd();
+}
+/** The greeting's suggestions depend on what is on: redraw it in place. */
+function refreshEmpty() {
+  const old = thr.querySelector<HTMLElement>(".empty");
+  if (!old) return;
+  const n = renderEmpty();
+  n.style.animation = "none";
+  old.replaceWith(n);
 }
 
 async function loadThread() {
@@ -572,12 +710,14 @@ function finishLive() {
   const L = live;
   live = null;
   clearStatus();
-  const fin = splitFollowups(L.full);
-  L.st.update(fin.text, true);
-  if (fin.fups.length) L.el.append(fupsEl(fin.fups));
-  L.el.classList.remove("streaming");
+  // the server's final text wins: non-streamed answers and refusals never arrive as deltas
   const m = turns.find((t) => t.ts === L.id) ?? { role: "assistant", text: L.full, ts: L.id };
   m.text = m.text || L.full;
+  const fin = splitFollowups(m.text);
+  if (m.text === L.full) L.st.update(fin.text, true);
+  else L.body.innerHTML = md(fin.text);
+  if (fin.fups.length) L.el.append(fupsEl(fin.fups));
+  L.el.classList.remove("streaming");
   L.el.dataset.text = m.text;
   L.el.append(actsEl(m as Msg));
   thr.querySelectorAll(".msg.ai.last").forEach((e) => e.classList.remove("last"));
@@ -587,7 +727,14 @@ function finishLive() {
 
 listen<Msg[]>("thread", (e) => {
   turns = e.payload;
-  if (pendingEl && turns.some((t) => t.role === "user" && t.text === pendingQ)) clearPending();
+  if (pendingEl) {
+    // the real question replaces ours at once; the "gathering" row stays until the answer's turn exists
+    const i = turns.findIndex((t) => t.role === "user" && t.ts >= pendingSince && t.text === pendingQ);
+    if (i >= 0) {
+      pendingEl.querySelector(".msg.user")?.remove();
+      if (turns[i + 1]?.role === "assistant") clearPending();
+    }
+  }
   if (!asking && live) finishLive();
   renderThread();
 });
@@ -618,31 +765,31 @@ listen<{ turn_id: number }>("answer_done", (e) => {
 // ------------------------------------------------------------------ ask
 function showError(msg: string, question: string) {
   errCard?.remove();
-  const keyErr = /api key|x-api-key|authentication|401/i.test(msg);
+  const noKey = /no api key|api key missing/i.test(msg);
+  const badKey = !noKey && /api[- ]key|authentication|\b401\b/i.test(msg);
   const budget = /budget/i.test(msg);
   const d = document.createElement("div");
-  d.className = "errcard" + (keyErr ? " key" : "");
+  d.className = "errcard" + (noKey ? " key nokey" : "");
   d.setAttribute("role", "alert");
-  const title = keyErr ? "Add your API key to start asking" : budget ? "Monthly budget reached" : "That didn't go through";
-  const body = keyErr ? `${esc(settings.assistant_name || "Adsum")} answers with Claude. Paste an Anthropic API key in Settings; it is stored in Windows Credential Manager.` : esc(msg);
-  d.innerHTML = `${keyErr ? I.key : I.warn}<div class="t"><b>${title}</b>${body}</div>`;
-  const act = document.createElement("button");
-  act.className = "btn";
-  if (keyErr) {
-    act.textContent = "Add API key";
-    act.addEventListener("click", () => openSettings("key"));
-  } else if (budget) {
-    act.textContent = "Raise budget";
-    act.addEventListener("click", () => openSettings("budget"));
-  } else {
-    act.textContent = "Retry";
-    act.addEventListener("click", () => {
+  const title = noKey ? "Add your API key to start asking" : badKey ? "Your API key was rejected" : budget ? "Monthly budget reached" : "That didn't go through";
+  const body = noKey ? `${esc(settings.assistant_name || "Adsum")} answers with Claude. Paste an Anthropic API key in Settings; it is stored in Windows Credential Manager.` : esc(msg);
+  d.innerHTML = `${noKey || badKey ? I.key : I.warn}<div class="t"><b>${title}</b>${body}</div>`;
+  const button = (label: string, fn: () => void) => {
+    const b = document.createElement("button");
+    b.className = "btn";
+    b.textContent = label;
+    b.addEventListener("click", fn);
+    d.append(b);
+  };
+  if (noKey) button("Add API key", () => openSettings("key"));
+  else if (badKey) button("Check API key", () => openSettings("key"));
+  else if (budget) button("Raise budget", () => openSettings("budget"));
+  if (!noKey && !budget)
+    button("Retry", () => {
       errCard?.remove();
       errCard = null;
       send(question);
     });
-  }
-  d.append(act);
   errCard = d;
   thr.append(d);
   scrollEnd(true);
@@ -650,7 +797,7 @@ function showError(msg: string, question: string) {
 
 async function send(text?: string) {
   const question = (text ?? q.value).trim();
-  if (!question || asking) return;
+  if (!question) return;
   if (question.startsWith("/") && !question.includes(" ")) {
     const c = CMDS.find((x) => x.k === question.slice(1).toLowerCase());
     if (c) {
@@ -661,53 +808,62 @@ async function send(text?: string) {
       return;
     }
   }
+  if (asking) return toast(`${BUSY_MSG}. Stop it first to ask something new.`);
   closeSlash();
+  // a chip, shortcut or voice question must not erase what is typed in the box
+  const fromBox = text === undefined || q.value.trim() === question;
+  const keep = () => {
+    if (!q.value) {
+      q.value = question;
+      autosize();
+    }
+  };
+  if (!hasKey) {
+    keep();
+    toast("Add your API key first", true);
+    return;
+  }
   errCard?.remove();
   errCard = null;
   if (mode === "bar") setMode("chat");
   showView("thread");
-  if (!hasKey) {
+  if (fromBox) {
     q.value = "";
     autosize();
-    showError("API key missing", question);
-    q.value = question;
-    autosize();
-    return;
   }
-  q.value = "";
-  autosize();
   asking = true;
   showPending(question);
   H.classList.add("busy");
   updateSend();
   stick = true;
   const ex = [...excluded];
-  let liveId: number | null = null;
+  const sent = flags.files ? (ctx?.files.map((f) => f.path) ?? []) : [];
+  let id: number | undefined;
   try {
+    if (camPending) await camPending;
     const r = await invoke<AskRes>("ask", { question, cameraJpegB64: excluded.has("camera") ? null : grabCamera(), exclude: ex });
-    liveId = live?.id ?? null;
+    id = live?.id ?? [...turns].reverse().find((t) => t.role === "assistant")?.ts;
     const info = `$${r.cost_usd.toFixed(4)} · in ${fmtK(r.input_tokens)} / out ${fmtK(r.output_tokens)} tokens · ${(r.ms / 1000).toFixed(1)} s · ${r.model}`;
-    const last = [...turns].reverse().find((t) => t.role === "assistant");
-    const id = liveId ?? last?.ts;
     if (id) meta.set(id, info);
     if (r.usage) usage = r.usage;
     excluded.clear();
-    invoke<FileC[]>("ctx_after_ask")
-      .then((f) => {
-        if (!f.length && flags.files) invoke("set_sense", { name: "files", on: false });
+    invoke<FileC[]>("ctx_after_ask", { sent })
+      .then(async (f) => {
+        if (!f.length && flags.files) await invoke("set_sense", { name: "files", on: false });
+        loadCtx();
       })
       .catch(() => {});
   } catch (e) {
-    if (live) {
+    const msg = err(e);
+    const busyElsewhere = msg === BUSY_MSG; // the live answer, if any, belongs to that other ask
+    if (live && !busyElsewhere) {
       live.el.remove();
       live = null;
     }
     clearPending();
-    showError(err(e), question);
-    if (!q.value) {
-      q.value = question;
-      autosize();
-    }
+    if (busyElsewhere) toast(msg, true);
+    else if (msg !== "Stopped") showError(msg, question);
+    keep();
   }
   asking = false;
   H.classList.remove("busy");
@@ -716,10 +872,10 @@ async function send(text?: string) {
     live.done = true;
     if (!live.raf) live.raf = requestAnimationFrame(pump);
   }
+  if (!turns.length) renderThread();
   // refresh the actions row once the cost is known
   setTimeout(() => {
-    const id = liveId;
-    if (id == null) return;
+    if (id === undefined) return;
     const el = els.get(id);
     const m = turns.find((t) => t.ts === id);
     if (el && m && !el.classList.contains("streaming")) {
@@ -729,8 +885,20 @@ async function send(text?: string) {
   loadCtx();
 }
 
+function stopAsk() {
+  invoke("cancel_ask").catch((e) => toast(err(e), true));
+}
+
+/** Send turns into Stop while an answer is in flight. */
+let sendIsStop = false;
 function updateSend() {
-  sendB.disabled = asking || !q.value.trim();
+  if (sendIsStop !== asking) {
+    sendIsStop = asking;
+    sendB.innerHTML = asking ? I.stop : I.send;
+    sendB.title = asking ? "Stop (Esc)" : "Send (Enter)";
+    sendB.setAttribute("aria-label", asking ? "Stop" : "Send");
+  }
+  sendB.disabled = !asking && !q.value.trim();
 }
 
 // ------------------------------------------------------------------ composer
@@ -743,11 +911,12 @@ let ctxT = 0;
 q.addEventListener("input", () => {
   lastType = Date.now();
   autosize();
+  slashSel = 0;
   updateSlash();
   clearTimeout(ctxT);
   ctxT = window.setTimeout(loadCtx, 650);
 });
-sendB.addEventListener("click", () => send());
+sendB.addEventListener("click", () => (asking ? stopAsk() : send()));
 $("b-mark").addEventListener("click", () => {
   if (mode === "bar") setMode("chat");
   else focusInput();
@@ -763,7 +932,7 @@ const CMDS: Cmd[] = [
   { k: "mic", d: "Microphone on/off", run: () => toggleSense("mic") },
   { k: "sys", d: "System audio on/off", run: () => toggleSense("sys") },
   { k: "camera", d: "Camera on/off", run: () => toggleSense("camera") },
-  { k: "files", d: "Files on/off", run: () => toggleSense("files") },
+  { k: "files", d: "Attach files…", run: () => pickFiles() },
   { k: "pause", d: "Pause all senses", run: () => pauseAll() },
   { k: "transcript", d: "Live transcript", run: () => showTranscript() },
   { k: "captions", d: "Captions on/off", run: () => setCaptions(!settings.captions) },
@@ -782,7 +951,9 @@ function updateSlash() {
   const box = $("slash");
   if (!m) return closeSlash();
   const f = m[1].toLowerCase();
-  slashList = CMDS.filter((c) => c.k.startsWith(f) || c.d.toLowerCase().includes(f));
+  // command names first, then words of the description
+  const byName = CMDS.filter((c) => c.k.startsWith(f));
+  slashList = [...byName, ...CMDS.filter((c) => !byName.includes(c) && c.d.toLowerCase().split(/\W+/).some((w) => w.startsWith(f)))];
   if (!slashList.length) return closeSlash();
   slashSel = Math.min(slashSel, slashList.length - 1);
   box.replaceChildren(
@@ -790,6 +961,7 @@ function updateSlash() {
       const b = document.createElement("button");
       b.className = i === slashSel ? "sel" : "";
       b.setAttribute("role", "option");
+      b.setAttribute("aria-selected", String(i === slashSel));
       b.innerHTML = `<b>/${c.k}</b> ${esc(c.d)}`;
       b.addEventListener("mousedown", (e) => {
         e.preventDefault();
@@ -802,30 +974,26 @@ function updateSlash() {
     }),
   );
   box.hidden = false;
-  $("chips").hidden = true;
-  $("tray").classList.remove("none");
-  box.querySelector(".sel")?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  box.querySelector(".sel")?.scrollIntoView({ block: "nearest" });
 }
 function closeSlash() {
-  const box = $("slash");
-  if (box.hidden) return;
-  box.hidden = true;
-  $("chips").hidden = false;
+  $("slash").hidden = true;
   slashSel = 0;
-  renderTray();
 }
 
 q.addEventListener("keydown", (e) => {
   const slashOpen = !$("slash").hidden;
-  if (slashOpen && (e.key === "Tab" || e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+  if (slashOpen && (e.key === "Tab" || e.key === "ArrowUp" || e.key === "ArrowDown")) {
     e.preventDefault();
-    const d = e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey) ? -1 : 1;
+    const d = e.key === "ArrowUp" || (e.key === "Tab" && e.shiftKey) ? -1 : 1;
     slashSel = (slashSel + d + slashList.length) % slashList.length;
     updateSlash();
     return;
   }
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    if (e.ctrlKey && !q.value.trim()) return; // empty box: Ctrl+Enter inserts the last answer (global keys)
     e.preventDefault();
+    e.stopPropagation(); // send() empties the box, which must not read as "insert" further up
     if (slashOpen && slashList[slashSel]) {
       const c = slashList[slashSel];
       q.value = "";
@@ -861,12 +1029,13 @@ document.addEventListener("keydown", (e) => {
     }
     if (!$("trpane").hidden) return void ($("trpane").hidden = true);
     if (view !== "thread") return showView(view === "read" ? "history" : "thread");
+    if (asking) return stopAsk();
     if (q.value) {
       q.value = "";
       autosize();
       return;
     }
-    if (mode === "chat" && !asking) return setMode("bar");
+    if (mode === "chat") return setMode("bar");
     return closeSurface();
   }
   if (e.altKey && !e.ctrlKey && /^Digit[1-6]$/.test(e.code)) {
@@ -904,7 +1073,7 @@ document.addEventListener("keydown", (e) => {
 });
 function copyLast() {
   const a = [...turns].reverse().find((t) => t.role === "assistant" && t.text);
-  if (a) copyText(a.text);
+  if (a) copyText(splitFollowups(a.text).text);
   else toast("No answer to copy yet");
 }
 
@@ -959,7 +1128,7 @@ async function setCaptions(on: boolean) {
   toast(on ? "Captions on" : "Captions off");
 }
 async function newChat() {
-  if (asking) return;
+  if (asking) return toast(`${BUSY_MSG}. Stop it first.`);
   await invoke("ctx_new_chat").catch((e) => toast(err(e), true));
   turns = [];
   errCard = null;
@@ -976,7 +1145,8 @@ async function newChat() {
 card.addEventListener("mousedown", (e) => {
   if (e.button !== 0) return;
   const t = e.target as HTMLElement;
-  if (t.closest("button, textarea, input, a, .msg, .hitem, .rbody, .trlist, .menu, video, .det, .errcard, .empty .sug, .chip")) return;
+  // scrolling areas are excluded whole: a drag on their scrollbar must not move the window
+  if (t.closest("button, textarea, input, a, .msg, .thread, .hlist, .hitem, .rbody, .trlist, .slash, .chips, .menu, video, .det, .errcard, .empty .sug, .chip")) return;
   e.preventDefault();
   getCurrentWindow().startDragging().catch(() => {});
 });
@@ -1076,8 +1246,12 @@ async function openItem(it: Item) {
 $("r-back").addEventListener("click", () => showView("history"));
 $("r-cont").addEventListener("click", async () => {
   if (!reading) return;
+  if (asking) return toast(`${BUSY_MSG}. Stop it first.`);
   try {
     await invoke("chat_continue", { kind: reading.kind, id: reading.id });
+    errCard?.remove();
+    errCard = null;
+    excluded.clear();
     turns = await invoke<Msg[]>("get_thread");
     showView("thread");
     renderThread(true);
@@ -1094,7 +1268,7 @@ $("r-del").addEventListener("click", async () => {
   if (!b.dataset.armed) {
     b.dataset.armed = "1";
     b.title = "Click again to delete permanently";
-    toast("Click delete again to remove it from memory");
+    toast(reading.kind === "session" ? "Click delete again to remove this session and the chats saved during it" : "Click delete again to remove it from memory");
     setTimeout(() => (b.dataset.armed = ""), 3000);
     return;
   }
@@ -1119,6 +1293,7 @@ async function loadCtx() {
     ctx = c;
     if (c.usage) usage = c.usage;
     hasKey = c.key;
+    renderKey();
     renderTray();
   } catch {
     /* backend busy: keep the old tray */
@@ -1159,7 +1334,8 @@ function renderTray() {
       }
     }
     for (const f of c.files) {
-      const d = chip(I.files, f.name, f.excerpt ? "excerpt" : f.image ? "image" : "", null, `${f.name} · ${f.kind} · ${Math.round(f.size / 1024)} KB${f.excerpt ? " · large: only the parts relevant to your question are sent" : ""}\n${f.pinned ? "Pinned: kept for every ask until removed or a new chat" : "Used for the next ask only. Pin it to keep it."}`);
+      const blind = !f.text && !f.image;
+      const d = chip(I.files, f.name, blind ? "name only" : f.excerpt ? "excerpt" : f.image ? "image" : "", null, `${f.name} · ${f.kind} · ${Math.round(f.size / 1024)} KB${blind ? " · could not be read: only its name and type are sent" : f.excerpt ? " · large: only the parts relevant to your question are sent" : ""}\n${f.pinned ? "Pinned: kept for every ask until removed or a new chat" : "Used for the next ask only. Pin it to keep it."}`, undefined, blind ? "warn" : "");
       const pin = document.createElement("button");
       pin.innerHTML = I.pin;
       pin.className = f.pinned ? "pinned" : "";
@@ -1206,7 +1382,7 @@ function renderTray() {
       if (!excluded.has("history")) est += c.history.tokens;
     }
   }
-  const any = box.children.length > 0 || !$("slash").hidden;
+  const any = box.children.length > 0;
   tray.classList.toggle("none", !any);
   // fullness ring: estimated tokens vs the thread cap, coloured by the monthly budget too
   const cap = c?.cap ?? 30000;
@@ -1228,9 +1404,17 @@ function lineHtml(l: Line) {
 }
 function renderLive() {
   const on = flags.mic || flags.sys;
-  $("live").hidden = !on;
+  // a loaded model that keeps transcribing ("STT: x (y download failed)") leaves room for captions
+  const busy = on && STT_BUSY.test(stt) && !(stt.startsWith("STT:") && lines.length > 0);
+  const box = $("live");
+  box.hidden = !on;
+  box.classList.toggle("stt", busy);
+  box.classList.toggle("bad", busy && /failed|no models/i.test(stt));
+  const ln = $("liveline");
+  ln.title = busy ? stt : "";
   const last = lines[lines.length - 1];
-  $("liveline").innerHTML = last ? lineHtml(last) : `<span style="color:var(--text-3)">Listening… captions appear here</span>`;
+  if (busy) ln.textContent = stt;
+  else ln.innerHTML = last ? lineHtml(last) : `<span style="color:var(--text-3)">Listening… captions appear here</span>`;
 }
 function showTranscript() {
   if (mode === "bar") setMode("chat");
@@ -1359,17 +1543,22 @@ listen<Hint>("hint", (e) => {
 
 // ------------------------------------------------------------------ peek window (closed)
 let peekWas = false;
+function peekWants() {
+  return {
+    hint: !!hint && !hintGone && !open,
+    ticker: tickerOn && !open && settings.captions && (flags.mic || flags.sys),
+    menu: menuOn && !open,
+    note: notes.length > 0 && !open,
+  };
+}
 function updatePeek() {
-  const showHint = !!hint && !hintGone && !open;
-  const showTicker = tickerOn && !open && settings.captions && (flags.mic || flags.sys);
-  const showMenu = menuOn && !open;
-  const showToast = !!apToast && !open;
-  $("phint").hidden = !showHint;
-  $("ticker").hidden = !showTicker;
-  $("pmenu").hidden = !showMenu;
-  $("ptoast").hidden = !showToast;
-  const on = showHint || showTicker || showMenu || showToast;
-  const interactive = showHint || showMenu || showToast;
+  const w = peekWants();
+  $("phint").hidden = !w.hint;
+  $("ticker").hidden = !w.ticker;
+  $("pmenu").hidden = !w.menu;
+  $("ptoast").hidden = !w.note;
+  const on = w.hint || w.ticker || w.menu || w.note;
+  const interactive = w.hint || w.menu || w.note;
   if (on) {
     H.classList.add("peeking");
     H.classList.remove("peek-out", "asleep");
@@ -1379,7 +1568,8 @@ function updatePeek() {
   } else if (peekWas) {
     H.classList.add("peek-out");
     setTimeout(() => {
-      if (!(hint && !hintGone && !open) && !(tickerOn && !open) && !menuOn && !apToast) {
+      // re-evaluated against "closed and showing": a menu or note left over from before must not keep the window
+      if (!Object.values(peekWants()).some(Boolean)) {
         H.classList.remove("peeking", "peek-out");
         invoke("surface_peek", { on: false, interactive: false }).catch(() => {});
       }
@@ -1396,11 +1586,18 @@ getCurrentWebview().onDragDropEvent(async (e) => {
   else if (p.type === "leave") $("drop").hidden = true;
   else if (p.type === "drop") {
     $("drop").hidden = true;
+    if (!p.paths.length) return;
     try {
-      await invoke("add_files", { paths: p.paths });
+      const before = await heldFiles();
+      toast(`Reading ${p.paths.length} file${p.paths.length > 1 ? "s" : ""}…`);
+      const after = await invoke<FileR[]>("add_files", { paths: p.paths });
       if (!flags.files) await invoke("set_sense", { name: "files", on: true });
-      toast(`${p.paths.length} file${p.paths.length > 1 ? "s" : ""} added for the next ask`);
-      loadCtx();
+      reportFiles(
+        p.paths.map((x) => x.split(/[\\/]/).pop() ?? x),
+        before,
+        after,
+      );
+      await loadCtx();
       focusInput();
     } catch (er) {
       toast(err(er), true);
@@ -1408,11 +1605,68 @@ getCurrentWebview().onDragDropEvent(async (e) => {
   }
 });
 
+const IMAGE_KIND = /^(png|jpe?g|gif|bmp|webp|tiff?|heic)$/i;
+async function heldFiles(): Promise<FileR[]> {
+  return (await invoke<St>("get_state")).files ?? [];
+}
+/** Say what was actually kept: at most 5 files are held, and some can only be named. */
+function reportFiles(wanted: string[], before: FileR[], after: FileR[]) {
+  const kept = new Set(after.map((f) => f.name));
+  const lost = wanted.filter((n) => !kept.has(n));
+  const evicted = before.filter((f) => !kept.has(f.name)).map((f) => f.name);
+  const blind = after.filter((f) => wanted.includes(f.name) && !f.text && !IMAGE_KIND.test(f.kind)).map((f) => f.name);
+  const n = wanted.length - lost.length;
+  const parts = [`${n} file${n === 1 ? "" : "s"} added for the next ask`];
+  if (lost.length) parts.push(`${lost.length} not added (5 at most)`);
+  if (evicted.length) parts.push(`removed older: ${evicted.join(", ")}`);
+  if (blind.length) parts.push(`only the name can be read: ${blind.join(", ")}`);
+  toast(parts.join(" · "), parts.length > 1);
+}
+let picking = false;
+/** Native file picker (Files turned on with nothing attached, or /files). False: nothing was attached. */
+async function pickFiles(): Promise<boolean> {
+  if (picking) return false;
+  picking = true;
+  let added = false;
+  try {
+    const before = await heldFiles();
+    const after = await invoke<FileR[]>("pick_files");
+    const fresh = after.filter((f) => !before.some((b) => b.name === f.name && b.size === f.size));
+    if (fresh.length) {
+      added = true;
+      if (!flags.files) await invoke("set_sense", { name: "files", on: true });
+      reportFiles(fresh.map((f) => f.name), before, after);
+      await loadCtx();
+      if (open) focusInput();
+    }
+  } catch (e) {
+    toast(err(e), true);
+  }
+  picking = false;
+  return added;
+}
+
 // ------------------------------------------------------------------ backend events
+let lastUi = "";
 listen<St>("state", (e) => {
   applyState(e.payload);
-  if (open) loadCtx();
+  if (!settings.captions && tickerOn) {
+    tickerOn = false;
+    updatePeek();
+  }
+  // model download progress ticks often: only rebuild the rest when something it shows has changed
+  const ui = JSON.stringify([e.payload.flags, e.payload.settings]);
+  if (ui === lastUi) return;
+  lastUi = ui;
+  if (open) {
+    loadCtx();
+    refreshEmpty();
+  }
+  if (menuOn) refreshMenu();
 });
+listen<Notice>("notice", (e) => toast(e.payload.text, e.payload.error));
+// e.g. the API key was just saved in Settings
+window.addEventListener("focus", () => open && refreshState().catch(() => {}));
 listen<{ open: boolean; up?: boolean; left?: boolean; focus?: boolean; hidden?: boolean }>("surface", (e) => onSurface(e.payload));
 listen("focus-ask", () => {
   invoke<boolean>("take_focus_ask").catch(() => false);
@@ -1443,6 +1697,10 @@ listen<string>("hotkey-error", (e) => toast(e.payload, true));
     const focus = await invoke<boolean>("take_focus_ask").catch(() => false);
     onSurface({ open: true, focus: focus || true });
   } else updatePeek();
+  // failures that happened while no page was listening
+  const queued = (await invoke<Notice[] | null>("take_notices").catch(() => null)) ?? [];
+  if (open && queued.length) toast(queued.map((n) => n.text).join(" · "), queued.some((n) => n.error));
+  else queued.forEach((n) => toast(n.text, n.error));
 })();
 
 function runCmd(k: string) {
@@ -1462,9 +1720,10 @@ function shortLabel(t: string) {
 
 /** Answers may end with a line "Follow-ups: a | b | c" (asked for in the prompt): shown as chips, not as text. */
 function splitFollowups(t: string, streaming = false): { text: string; fups: string[] } {
-  const m = /\n\s*(?:\*\*)?(?:suggested )?follow-?ups?(?:\*\*)?\s*:(?:\*\*)?\s*([^\n]*)\s*$/i.exec(t);
-  if (m) {
-    const fups = m[1].split("|").map((x) => x.replace(/^[\s"'\-*]+|[\s"'*]+$/g, "")).filter((x) => x.length > 2).slice(0, 3);
+  const m = /\n\s*(?:\*\*)?(?:suggested )?follow-?up(s?)(?:\*\*)?\s*:(?:\*\*)?\s*([^\n]*)\s*$/i.exec(t);
+  // "Follow-up: Priya sends the notes" is content, not chips: chips come as "a | b" or plural questions
+  if (m && (m[2].includes("|") || (m[1] && m[2].trim().endsWith("?")))) {
+    const fups = m[2].split("|").map((x) => x.replace(/^[\s"'\-*]+|[\s"'*]+$/g, "")).filter((x) => x.length > 2).slice(0, 3);
     return { text: t.slice(0, m.index).trimEnd(), fups };
   }
   if (streaming) {
@@ -1493,9 +1752,11 @@ function fupsEl(f: string[]) {
 // the question bubble and a thinking shimmer appear at once; the real turns replace them when the core echoes back
 let pendingEl: HTMLElement | null = null;
 let pendingQ = "";
+let pendingSince = 0; // so an older, identical question is not mistaken for this one
 function showPending(question: string) {
   clearPending();
   pendingQ = question;
+  pendingSince = Date.now() - 1000;
   const box = document.createElement("div");
   box.style.display = "contents";
   const u = userEl({ role: "user", text: question, ts: Date.now() });
@@ -1514,11 +1775,15 @@ function clearPending() {
   pendingEl = null;
 }
 
+function insertTarget() {
+  return invoke<string | null>("insert_target").catch(() => null);
+}
 async function insertText(t: string) {
   if (!t.trim()) return;
   try {
+    const to = await insertTarget();
     await invoke("insert_into_app", { text: t });
-    toast("Inserted into your app");
+    toast(`Inserted into ${to || "your app"}`);
   } catch (e) {
     toast(err(e), true);
   }
@@ -1584,7 +1849,12 @@ listen<{ phase: string; text: string; level: number }>("ptt", (e) => {
   } else {
     box.hidden = true;
     comp.classList.remove("ptt-on");
-    if (p.phase === "final" && p.text) send(p.text);
+    if (p.phase === "final" && p.text && asking) {
+      // never drop a spoken question: leave it in the box
+      q.value = q.value ? `${q.value} ${p.text}` : p.text;
+      autosize();
+      toast(`${BUSY_MSG}. Your question is in the box.`);
+    } else if (p.phase === "final" && p.text) send(p.text);
     else if (p.phase === "error") toast(p.text, true);
   }
 });
@@ -1600,8 +1870,7 @@ let orbHover = false;
 let menuHover = false;
 let menuT = 0;
 let hideT = 0;
-let apToast: { sense: string; text: string } | null = null;
-let apToastT = 0;
+let resumeSet: string[] = [];
 const SENSE_NAME: Record<string, string> = { mic: "Mic", sys: "Audio", screen: "Screen", camera: "Camera", files: "Files" };
 
 async function loadAp() {
@@ -1613,6 +1882,15 @@ async function loadAp() {
     apAvail = false; // backend without auto mode: the menu still works from the sense flags
     apState = {};
   }
+}
+async function loadResume() {
+  resumeSet = (await invoke<string[] | null>("resume_set").catch(() => null)) ?? [];
+}
+async function refreshMenu() {
+  await Promise.all([loadAp(), loadResume()]);
+  if (!menuOn) return;
+  renderMenu();
+  updatePeek(); // the height may have changed
 }
 function renderMenu() {
   const m = $("pmenu");
@@ -1630,16 +1908,16 @@ function renderMenu() {
     b.setAttribute("aria-checked", String(on));
     b.title = `${SENSE_NAME[k]}: ${on ? "on" : "off"}${a.reason ? " · " + a.reason : ""}`;
     b.innerHTML = `${a.by_auto ? '<span class="ab">AUTO</span>' : ""}${I[k as keyof typeof I]}<span>${SENSE_NAME[k]}</span><span class="st">${esc(a.by_auto && a.reason ? a.reason : on ? "On" : "Off")}</span>`;
-    if (apAvail) {
+    // only audio senses are ever stopped by auto, and only a running one can be pinned
+    if (apAvail && (k === "mic" || k === "sys") && (on || a.pinned)) {
       const pin = document.createElement("span");
       pin.className = "pin" + (a.pinned ? " on" : "");
       pin.title = a.pinned ? "Pinned: auto will not stop it" : "Pin: auto never stops it";
       pin.innerHTML = I.pin;
       pin.addEventListener("click", async (e) => {
         e.stopPropagation();
-        await invoke("autopilot_pin", { sense: k, on: !a.pinned }).catch(() => {});
-        await loadAp();
-        renderMenu();
+        await invoke("autopilot_pin", { sense: k, pinned: !a.pinned }).catch((x) => toast(err(x), true));
+        await refreshMenu();
       });
       b.append(pin);
     }
@@ -1660,13 +1938,16 @@ function renderMenu() {
     hideMenu(true);
     invoke("surface_open").catch(() => {});
   });
-  if (any) mk("Stop all", "ghost", () => (apAvail ? invoke("autopilot_stop_all").catch(() => invoke("pause_all_cmd")) : invoke("pause_all_cmd")).finally(() => setTimeout(renderMenu, 150)));
-  else mk("Resume", "ghost", () => invoke("resume_senses").catch(() => {}).finally(() => setTimeout(renderMenu, 150)));
-  if (apAvail && auto) mk("Snooze auto 30 min", "ghost", () => invoke("autopilot_snooze", { minutes: 30 }).catch(() => {}).finally(() => { loadAp().then(renderMenu); }));
+  const failed = (e: unknown) => toast(err(e), true);
+  const later = () => setTimeout(refreshMenu, 150);
+  if (any) mk("Stop all", "ghost", () => (apAvail ? invoke("autopilot_stop_all").catch(() => invoke("pause_all_cmd")) : invoke("pause_all_cmd")).catch(failed).finally(later));
+  else if (resumeSet.length) mk(`Resume ${resumeSet.map((k) => SENSE_NAME[k] ?? k).join(", ")}`, "ghost", () => invoke("resume_senses").catch(failed).finally(later));
+  if (apAvail && auto) mk("Snooze auto 30 min", "ghost", () => invoke("autopilot_snooze", { minutes: 30 }).catch(failed).finally(later));
 }
 async function showMenu() {
   if (open || menuOn) return;
-  await loadAp();
+  await Promise.all([loadAp(), loadResume()]);
+  if (open || menuOn) return; // clicked while we were loading
   renderMenu();
   $("pmenu").classList.remove("out");
   menuOn = true;
@@ -1705,34 +1986,17 @@ $("pmenu").addEventListener("pointerleave", () => {
   menuHover = false;
   scheduleHide();
 });
-listen<St>("state", () => menuOn && renderMenu());
 
 // autopilot feedback: "Stopped System audio: music only · Undo" beside the orb (6 s); Undo turns it back on and pins it
 listen<{ sense: string; action: string; reason?: string; auto?: boolean }>("autopilot", async (e) => {
   const p = e.payload;
-  await loadAp();
-  if (menuOn) renderMenu();
+  if (menuOn) refreshMenu();
   if (p.action !== "stop" || !p.auto) return;
   const name = SENSES.find((r) => r[0] === p.sense)?.[1] ?? p.sense;
-  apToast = { sense: p.sense, text: `Stopped ${name}${p.reason ? ": " + p.reason : ""}` };
-  const t = $("ptoast");
-  t.innerHTML = `<span class="t">${esc(apToast.text)}</span>`;
-  const undo = document.createElement("button");
-  undo.className = "btn";
-  undo.textContent = "Undo";
-  const sense = p.sense;
-  undo.addEventListener("click", async () => {
-    apToast = null;
-    updatePeek();
-    await toggleSense(sense as keyof Flags, true);
-    await invoke("autopilot_pin", { sense, on: true }).catch(() => {});
+  toast(`Stopped ${name}${p.reason ? ": " + p.reason : ""}`, false, {
+    label: "Undo",
+    run: async () => {
+      if (await toggleSense(p.sense as keyof Flags, true)) await invoke("autopilot_pin", { sense: p.sense, pinned: true }).catch((x) => toast(err(x), true));
+    },
   });
-  t.append(undo);
-  if (open) toast(apToast.text);
-  clearTimeout(apToastT);
-  apToastT = window.setTimeout(() => {
-    apToast = null;
-    updatePeek();
-  }, 6000);
-  updatePeek();
 });

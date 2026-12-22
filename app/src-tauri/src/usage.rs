@@ -21,10 +21,23 @@ pub fn cost(input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
 }
 
 /// Per-model USD prices per MTok. Cache write = 1.25x input (5-minute TTL).
-/// Haiku 5.5: $0.10 in, $0.50 out. Unknown models are billed at Sonnet rates (conservative).
+/// Haiku 5.5: $0.10 in, $0.50 out. The other rows cover the models a server-side fallback can answer with.
+/// Unknown models are billed at Sonnet 5.5 rates.
 pub fn prices(model: &str) -> (f64, f64, f64) {
-    // (input, output, cache read) per MTok; Sonnet 5.5 cache read is 0.05x input, Haiku 5.5 is 0.1x input
-    if model.contains("haiku") { (0.10, 0.50, 0.01) } else { (2.0, 10.0, 0.10) }
+    // (input, output, cache read) per MTok
+    if model.contains("haiku") {
+        (0.10, 0.50, 0.01)
+    } else if model.starts_with("claude-opus-5-5") || model.starts_with("claude-opus-5-6") {
+        (4.0, 20.0, 0.20)
+    } else if model.starts_with("claude-opus") {
+        (5.0, 25.0, 0.50)
+    } else if model == "claude-sonnet-5" {
+        (2.0, 10.0, 0.20)
+    } else if model.starts_with("claude-sonnet-4") {
+        (3.0, 15.0, 0.30)
+    } else {
+        (2.0, 10.0, 0.10)
+    }
 }
 
 pub fn cost_model(model: &str, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
@@ -69,20 +82,16 @@ fn add(m: &mut BTreeMap<String, Day>, today: i64, model: &str, i: u64, o: u64, c
     m.retain(|k, _| *k >= cutoff);
 }
 
-/// `input` is uncached input tokens as reported by the API.
-pub fn record(input: u64, output: u64, cache_read: u64, cache_write: u64) {
-    record_model("claude-sonnet-5-5", input, output, cache_read, cache_write)
-}
+/// Ask, condense, memory and autopilot threads all record: one read-modify-write at a time.
+static WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Record one API call of any model with that model's prices.
 pub fn record_model(model: &str, input: u64, output: u64, cache_read: u64, cache_write: u64) {
     let Some(p) = path() else { return };
+    let _one = WRITE.lock();
     let mut m = load();
     add(&mut m, today_days(), model, input, output, cache_read, cache_write);
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let _ = std::fs::write(p, serde_json::to_string(&m).unwrap_or_default());
+    let _ = crate::tiering::write_atomic(&p, &serde_json::to_string(&m).unwrap_or_default());
 }
 
 fn sums(m: &BTreeMap<String, Day>, today: i64) -> (f64, f64) {
@@ -132,6 +141,9 @@ mod tests {
         assert!((h - (0.10 + 0.50 + 0.01 + 0.125)).abs() < 1e-9);
         // Sonnet cache read is a flat $0.10/MTok (0.05x input)
         assert!((cost_model("claude-sonnet-5-5", 0, 0, 1_000_000, 0) - 0.10).abs() < 1e-9);
+        // fallback models are priced at their own rates
+        assert_eq!(prices("claude-opus-4-8"), (5.0, 25.0, 0.50));
+        assert_eq!(prices("claude-sonnet-5"), (2.0, 10.0, 0.20));
         assert!((cost_model("claude-sonnet-5-5", 0, 0, 0, 1_000_000) - 2.5).abs() < 1e-9);
         let mut m = BTreeMap::new();
         add(&mut m, 20000, "claude-haiku-5-5", 1_000_000, 0, 0, 0);

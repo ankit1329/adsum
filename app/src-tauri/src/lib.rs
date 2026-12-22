@@ -25,6 +25,7 @@ mod chats;
 mod mock;
 mod ptt;
 mod fonts;
+mod picker;
 mod autopilot;
 mod hygiene;
 
@@ -113,7 +114,8 @@ fn emit_state(app: &AppHandle, st: &AppState) {
     }
     panel::senses_changed(app, f.mic || f.sys);
     let status = st.stt_status.lock().clone();
-    let _ = app.emit("state", json!({"flags": f, "orb": orb, "stt": status, "tier": tier_id(st), "snr": snr_json(st)}));
+    let settings = st.settings.lock().clone(); // so an open or peeking surface follows Settings live
+    let _ = app.emit("state", json!({"flags": f, "orb": orb, "stt": status, "tier": tier_id(st), "snr": snr_json(st), "settings": settings}));
     let tray = match orb { "ears" => "listening", "eyes" | "camera" => "seeing", "full" => "full", _ => "idle" };
     if let Some(t) = app.tray_by_id("main") {
         // tooltip carries model download progress (the native orb has no tooltip)
@@ -159,10 +161,11 @@ fn start_audio(app: &AppHandle, st: &Arc<AppState>, who: &'static str) -> Result
         let speaker = if who == "Them" { meeting::label_for(seg_start, seg_end) } else { None };
         diag::content("transcript", json!({"who": who, "speaker": speaker, "text": text, "dur_s": seg_end.duration_since(seg_start).as_secs_f32(), "tier": tier_id(&st2), "model": st2.slot.lock().as_ref().map(|s| s.model_name.clone())}));
         let _ = app2.emit("transcript", json!({"who": who, "text": text, "speaker": speaker}));
-        let mut t = st2.transcript.lock();
+        // before the transcript lock: the memory snapshot takes its own lock first, then the transcript
         if let Some(sp) = &speaker {
             memory::note_speaker(sp);
         }
+        let mut t = st2.transcript.lock();
         t.push(Line { at: Instant::now(), wall: condense::wall_now(), seq: condense::next_seq(), who, text, speaker, low: autopilot::is_low(who) });
         // self-cleaning: the background condenser replaces old lines with a summary; this is the hard cap
         let chars: Vec<usize> = t.iter().map(|l| l.text.len() + 24).collect();
@@ -204,16 +207,30 @@ fn apply_sense_inner(app: &AppHandle, st: &Arc<AppState>, name: &str, on: bool) 
     };
     match name {
         "mic" | "sys" => {
+            let stop = || {
+                if name == "mic" {
+                    st.mic.stop()
+                } else {
+                    st.sys.stop();
+                    meeting::stop();
+                }
+            };
             if on {
                 set(true); // flag first: the model loader / monitor consult it
+                emit_state(app, st); // the orb lights up at once; loading the model can take a while
                 if let Err(e) = start_audio(app, st, if name == "mic" { "Me" } else { "Them" }) {
                     set(false);
                     release_stt(app, st);
+                    emit_state(app, st);
                     return Err(e);
                 }
+                // switched off (or paused) while the model was loading: never leave a stream running
+                if !flag(st, name) {
+                    stop();
+                }
             } else {
-                if name == "mic" { st.mic.stop() } else { st.sys.stop(); meeting::stop(); }
-                set(false);
+                set(false); // flag first, so an "on" still in progress sees it and backs out
+                stop();
             }
         }
         _ => set(on),
@@ -224,13 +241,36 @@ fn apply_sense_inner(app: &AppHandle, st: &Arc<AppState>, name: &str, on: bool) 
     Ok(())
 }
 
+fn flag(st: &AppState, name: &str) -> bool {
+    let f = st.flags.lock();
+    match name {
+        "mic" => f.mic,
+        "sys" => f.sys,
+        "screen" => f.screen,
+        "camera" => f.camera,
+        _ => f.files,
+    }
+}
+
+/// An audio device disappeared and could not be reopened: show the sense as off, never as listening.
+pub(crate) fn sense_failed(app: &AppHandle, name: &str, reason: &str) {
+    let st = app.state::<Arc<AppState>>().inner().clone();
+    if !flag(&st, name) {
+        return;
+    }
+    let _ = apply_sense(app, &st, name, false);
+    let what = if name == "mic" { "Microphone" } else { "System audio" };
+    panel::notice(app, format!("{what} stopped: {reason}"), true);
+}
+
 pub(crate) fn pause_all(app: &AppHandle, st: &Arc<AppState>) {
     diag::event("pause_all", json!({}));
     panel::remember_set(st); // so "resume" (pause / all hotkeys) can restore what was on
+    autopilot::suppress_all(); // or auto mode would turn things straight back on
+    *st.flags.lock() = Flags::default();
     st.mic.stop();
     st.sys.stop();
     meeting::stop();
-    *st.flags.lock() = Flags::default();
     release_stt(app, st);
     emit_state(app, st);
     orb::set_paused(true); // desaturated until any sense is turned on again (emit_state clears it)
@@ -427,18 +467,61 @@ fn save_key(key: String) -> Result<(), String> {
     ask::set_key(&key)
 }
 
-#[tauri::command]
-fn add_files(st: St, paths: Vec<String>) -> Vec<serde_json::Value> {
+/// Read the files off the UI thread (a scanned PDF can take seconds), then add them.
+fn attach(st: &AppState, paths: &[String]) -> Vec<serde_json::Value> {
+    let skip = paths.len().saturating_sub(files::MAX_FILES);
+    let read: Vec<files::FileItem> = paths[skip..].iter().map(|p| files::read(p)).collect();
     let mut v = st.files.lock();
-    for p in paths {
-        v.push(files::read(&p));
+    for i in read {
+        v.retain(|x| x.path != i.path); // the same file dropped again is refreshed, not duplicated
+        v.push(i);
     }
-    // bounded: keep the last 5
-    let n = v.len();
-    if n > 5 {
-        v.drain(..n - 5);
+    while v.len() > files::MAX_FILES {
+        // pinned files stay; the oldest unpinned one goes
+        let at = v.iter().position(|i| !ctx::is_pinned(&i.path)).unwrap_or(0);
+        v.remove(at);
     }
     v.iter().map(|i| json!({"name": i.name, "kind": i.kind, "size": i.size, "text": i.text.is_some(), "truncated": i.truncated})).collect()
+}
+
+#[tauri::command(async)]
+fn add_files(st: St, paths: Vec<String>) -> Vec<serde_json::Value> {
+    attach(&st, &paths)
+}
+
+#[tauri::command(async)]
+fn pick_files(st: St) -> Vec<serde_json::Value> {
+    let paths = picker::pick_files();
+    attach(&st, &paths)
+}
+
+/// Links in answers open in the default browser. Web links only.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    if !web || url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"') {
+        return Err("only web links can be opened".into());
+    }
+    let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    let r = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            windows::core::PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    if r.0 as usize <= 32 {
+        return Err("could not open the link".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_ask() {
+    ask::cancel();
 }
 
 #[tauri::command]
@@ -446,7 +529,7 @@ fn clear_files(st: St) {
     st.files.lock().clear();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn peek(app: AppHandle, st: St) -> Result<serde_json::Value, String> {
     if !st.flags.lock().screen {
         return Err("screen sense is off".into());
@@ -470,6 +553,13 @@ fn peek(app: AppHandle, st: St) -> Result<serde_json::Value, String> {
 /// ("screen", "files", "transcript", "memory", "camera", "history": left out of this one ask).
 #[tauri::command(async)]
 fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>, exclude: Option<Vec<String>>) -> Result<ask::AskResult, String> {
+    // one answer at a time: two would interleave the conversation and could not both be stopped
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::SeqCst;
+    if BUSY.swap(true, SeqCst) {
+        return Err("Still answering the last question".into());
+    }
+    ask::reset_cancel();
     orb::set_busy(true);
     autopilot::note_ask();
     let r = match mock::ask(&app, &st, &question) {
@@ -477,6 +567,7 @@ fn ask(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<String>
         None => ask_run(app, st, question, camera_jpeg_b64, exclude),
     };
     orb::set_busy(false);
+    BUSY.store(false, SeqCst);
     r
 }
 
@@ -613,10 +704,6 @@ fn ask_run(app: AppHandle, st: St, question: String, camera_jpeg_b64: Option<Str
     if !pending.is_empty() {
         let _ = app.emit("answer_delta", json!({"turn_id": turn_id, "text": std::mem::take(&mut pending)}));
     }
-    if let Ok(a) = &r {
-        // AskResult.input_tokens includes cache tokens; record the uncached part
-        usage::record(a.input_tokens - a.cache_read_tokens - a.cache_write_tokens, a.output_tokens, a.cache_read_tokens, a.cache_write_tokens);
-    }
     let r = r.map(|mut a| {
         a.usage = Some(usage::summary(st.settings.lock().budget_usd));
         if let Some(u) = &a.usage {
@@ -695,6 +782,10 @@ pub fn run() {
         selftest::run();
         return;
     }
+    // a second launch summons the running Adsum instead of adding a second orb
+    if !orb::single_instance() {
+        return;
+    }
     diag::init();
     let state = new_state();
     {
@@ -715,7 +806,8 @@ pub fn run() {
         )
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
-            set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, clear_files, peek, ask, thread::get_thread, thread::new_chat,
+            set_sense, set_setting, meeting::set_meeting_setting, get_state, hide_panel, pause_all_cmd, save_key, add_files, pick_files, open_url, cancel_ask, clear_files, peek, ask, thread::get_thread, thread::new_chat,
+            panel::take_notices, panel::insert_target, panel::resume_set, panel::suspend_hotkeys,
             panel::set_hotkey, panel::hotkey_table, panel::suggest_hotkey_for_name, panel::take_focus_ask,
             memory::memory_info, memory::memory_delete, memory::memory_forget_all, hints::get_hint, hints::hint_accept, hints::hint_snooze, diag::diag_info, diag::open_logs_folder, diag::diag_sizes, diag::export_diagnostics, diag::take_open_export,
             panel::surface_size, panel::surface_peek, panel::surface_state, panel::surface_reattach, panel::open_settings_window, panel::insert_into_app, panel::surface_open, panel::resume_senses, fonts::list_fonts, autopilot::autopilot_state, autopilot::autopilot_info, autopilot::autopilot_pin, autopilot::autopilot_snooze, autopilot::autopilot_stop_all, hygiene::wipe_preview, hygiene::wipe_all_data,

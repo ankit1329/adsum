@@ -2,6 +2,47 @@
 use base64::Engine;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+const MODEL: &str = "claude-sonnet-5-5";
+/// The whole error of an ask that was stopped before any text arrived.
+const STOPPED: &str = "Stopped";
+
+static CANCEL: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Stop the answer being generated (checked while streaming and between tool rounds).
+pub fn cancel() {
+    CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// Clear an earlier stop; call as each ask starts.
+pub fn reset_cancel() {
+    CANCEL.store(false, Ordering::SeqCst);
+}
+
+pub fn cancelled() -> bool {
+    CANCEL.load(Ordering::SeqCst)
+}
+
+/// Whether `send` is running.
+pub fn in_flight() -> bool {
+    IN_FLIGHT.load(Ordering::SeqCst) > 0
+}
+
+struct InFlight;
+impl InFlight {
+    fn enter() -> Self {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        InFlight
+    }
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Stable system prompt (glossary included) so it can carry the cache breakpoint.
 pub fn system_prompt(user: &str, assistant: &str, glossary: &str) -> String {
@@ -165,7 +206,7 @@ pub fn build_body(question: &str, s: &Senses) -> Value {
     }
     system.last_mut().unwrap()["cache_control"] = json!({"type":"ephemeral"});
     let mut body = json!({
-        "model": "claude-sonnet-5-5",
+        "model": MODEL,
         "max_tokens": 16000,
         "output_config": {"effort": "low"},
         "fallbacks": "default",
@@ -203,7 +244,11 @@ pub fn memory_tool() -> Value {
 /// Streams the answer (SSE); `on_delta` receives text chunks as they arrive, `on_status` short progress texts
 /// ("Searching memory…") while a tool runs. Tool rounds (at most `MAX_TOOL_ROUNDS`) are handled here.
 pub fn send(question: &str, s: Senses, on_delta: &mut dyn FnMut(&str), on_status: &mut dyn FnMut(&str)) -> Result<AskResult, String> {
+    let _busy = InFlight::enter();
     let key = get_key().ok_or("No API key saved. Add it in settings.")?;
+    if cancelled() {
+        return Err(STOPPED.into()); // stopped while the senses were being gathered
+    }
     let body = build_body(question, &s);
     if crate::diag::dev_on() {
         crate::diag::dev_json("request", &body);
@@ -220,14 +265,16 @@ pub fn send(question: &str, s: Senses, on_delta: &mut dyn FnMut(&str), on_status
             notes.push(format!("memory searched {}x", o.tool_calls));
         }
         notes.extend(o.notes);
-        let (a, stop) = finish(o.model, &o.stop, o.text, o.usage, notes, t0);
+        let (mut a, stop) = finish(o.model, &o.stop, o.text, o.usage, notes, t0);
+        a.cost_usd = o.cost; // priced round by round, per model
         (a, stop, o.tool_calls)
     });
     match &r {
         Ok((a, stop, tools)) => {
+            // no notes here: they can name files, and metadata logs are exported without the content opt-in
             crate::diag::event("ask", json!({"ms_total": a.ms, "model": a.model, "input_tokens": a.input_tokens, "output_tokens": a.output_tokens,
                 "cache_read": a.cache_read_tokens, "cache_write": a.cache_write_tokens, "cost_usd": a.cost_usd, "sources": sources,
-                "image_dropped": image_dropped, "stop_reason": stop, "tool_calls": tools, "notes": a.notes}));
+                "image_dropped": image_dropped, "stop_reason": stop, "tool_calls": tools}));
             crate::diag::content("ask", json!({"question": question, "answer": a.answer, "transcript_sent": transcript_sent}));
         }
         Err(e) => crate::diag::event("ask_error", json!({"err": e})),
@@ -268,6 +315,79 @@ pub struct StreamAcc {
     /// Indexes of tool_use blocks whose streamed input was not valid JSON.
     pub bad_json: Vec<usize>,
     pub interrupted: Option<String>,
+    /// The user stopped this round.
+    pub cancelled: bool,
+    error_type: String,
+    /// Per-attempt usage, filled only when a server-side fallback ran (each attempt is billed at its model's rates).
+    iterations: Vec<Attempt>,
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Attempt {
+    model: String,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+/// The attempts in `usage.iterations`, or none when no fallback model ran.
+fn attempts(usage: &Value, model: &str) -> Vec<Attempt> {
+    let Some(list) = usage["iterations"].as_array() else { return vec![] };
+    if !list.iter().any(|x| x["type"] == "fallback_message") {
+        return vec![];
+    }
+    list.iter()
+        .map(|x| {
+            let g = |k: &str| x[k].as_u64().unwrap_or(0);
+            Attempt {
+                model: x["model"].as_str().unwrap_or(model).into(),
+                input: g("input_tokens"),
+                output: g("output_tokens"),
+                cache_read: g("cache_read_input_tokens"),
+                cache_write: g("cache_creation_input_tokens"),
+            }
+        })
+        .collect()
+}
+
+/// What one round used, as (model, input, output, cache read, cache write) per billed attempt.
+fn billed(acc: &StreamAcc) -> Vec<(&str, u64, u64, u64, u64)> {
+    if !acc.iterations.is_empty() {
+        return acc.iterations.iter().map(|a| (a.model.as_str(), a.input, a.output, a.cache_read, a.cache_write)).collect();
+    }
+    if acc.input + acc.output + acc.cache_read + acc.cache_write == 0 {
+        return vec![];
+    }
+    let model = if acc.model.is_empty() { MODEL } else { &acc.model };
+    vec![(model, acc.input, acc.output, acc.cache_read, acc.cache_write)]
+}
+
+fn round_cost(acc: &StreamAcc) -> f64 {
+    billed(acc).into_iter().map(|(m, i, o, cr, cw)| crate::usage::cost_model(m, i, o, cr, cw)).sum()
+}
+
+fn record_usage(acc: &StreamAcc) {
+    for (m, i, o, cr, cw) in billed(acc) {
+        crate::usage::record_model(m, i, o, cr, cw);
+    }
+}
+
+/// Where the last `fallback` block sits; blocks before it came from a model that declined.
+fn last_fallback(blocks: &[Value]) -> usize {
+    blocks.iter().rposition(|b| b["type"] == "fallback").unwrap_or(0)
+}
+
+/// The assistant content to send back: as returned, except that the declined model's thinking and tool_use
+/// blocks (before the last `fallback` block) are left out, as the fallback docs ask.
+fn replayable(blocks: &[Value]) -> Vec<Value> {
+    let cut = last_fallback(blocks);
+    blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| !b.is_null() && (*i >= cut || !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking" | "connector_text" | "tool_use"))))
+        .map(|(_, b)| b.clone())
+        .collect()
 }
 
 pub struct ToolUse {
@@ -280,10 +400,11 @@ pub struct ToolUse {
 impl StreamAcc {
     /// The tool_use blocks of this message, in order.
     pub fn tool_uses(&self) -> Vec<ToolUse> {
+        let cut = last_fallback(&self.blocks);
         self.blocks
             .iter()
             .enumerate()
-            .filter(|(_, b)| b["type"] == "tool_use")
+            .filter(|(i, b)| *i >= cut && b["type"] == "tool_use")
             .map(|(i, b)| ToolUse { id: b["id"].as_str().unwrap_or("").into(), name: b["name"].as_str().unwrap_or("").into(), input: b["input"].clone(), bad_json: self.bad_json.contains(&i) })
             .collect()
     }
@@ -316,6 +437,10 @@ impl StreamAcc {
                     }
                     self.blocks[i] = v["content_block"].clone();
                     self.partial[i].clear();
+                    // a fallback partway through: message_start still names the model that declined
+                    if let Some(to) = self.blocks[i]["to"]["model"].as_str().filter(|_| self.blocks[i]["type"] == "fallback") {
+                        self.model = to.to_string();
+                    }
                 }
             }
             "content_block_delta" => {
@@ -371,6 +496,10 @@ impl StreamAcc {
                 if let Some(o) = g(u, "output_tokens") {
                     self.output = o;
                 }
+                let it = attempts(u, &self.model);
+                if !it.is_empty() {
+                    self.iterations = it;
+                }
                 // usage on message_delta is cumulative; take input/cache counts when present and non-zero
                 for (k, dst) in [("input_tokens", &mut self.input), ("cache_read_input_tokens", &mut self.cache_read), ("cache_creation_input_tokens", &mut self.cache_write)] {
                     if let Some(x) = g(u, k).filter(|x| *x > 0) {
@@ -379,40 +508,40 @@ impl StreamAcc {
                 }
             }
             "message_stop" => self.done = true,
-            "error" => self.error = Some(v["error"]["message"].as_str().unwrap_or("stream error").to_string()),
+            "error" => {
+                self.error_type = v["error"]["type"].as_str().unwrap_or("").to_string();
+                self.error = Some(v["error"]["message"].as_str().unwrap_or("stream error").to_string());
+            }
             _ => {}
         }
     }
 }
 
-/// A complete (non-streamed) Messages response as an accumulator.
-pub fn acc_from_message(v: &Value) -> StreamAcc {
-    let u = &v["usage"];
-    let g = |k: &str| u[k].as_u64().unwrap_or(0);
-    let blocks: Vec<Value> = v["content"].as_array().cloned().unwrap_or_default();
-    let text = blocks.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect::<String>();
-    StreamAcc {
-        text,
-        stop: v["stop_reason"].as_str().unwrap_or("").into(),
-        model: v["model"].as_str().unwrap_or("").into(),
-        input: g("input_tokens"),
-        output: g("output_tokens"),
-        cache_read: g("cache_read_input_tokens"),
-        cache_write: g("cache_creation_input_tokens"),
-        done: true,
-        partial: vec![String::new(); blocks.len()],
-        blocks,
-        ..Default::default()
+/// Mark an answer that stopped early, so it never looks complete.
+fn cut_off(text: &str) -> String {
+    if text.trim().is_empty() {
+        return "The answer was cut off before any text arrived. Try again, or ask something narrower.".into();
     }
+    // cut inside the follow-ups footer: the answer itself is complete
+    if crate::thread::strip_followups(text) != text {
+        return text.to_string();
+    }
+    let fence = if text.matches("```").count() % 2 == 1 { "\n```" } else { "" };
+    format!("{}{fence}\n\n(answer cut off)", text.trim_end())
 }
 
 fn finish(model: String, stop: &str, text: String, usage: (u64, u64, u64, u64), mut notes: Vec<String>, t0: std::time::Instant) -> (AskResult, String) {
     let (i, o, cr, cw) = usage;
     let mut answer = text;
-    if stop == "refusal" {
-        answer = "The model declined to answer this request.".into();
-    } else if stop == "max_tokens" {
-        notes.push("answer truncated at max_tokens".into());
+    match stop {
+        "refusal" => answer = "The model declined to answer this request.".into(),
+        "max_tokens" | "model_context_window_exceeded" => {
+            notes.push(format!("answer truncated at {stop}"));
+            answer = cut_off(&answer);
+        }
+        "interrupted" => answer = cut_off(&answer),
+        _ if answer.trim().is_empty() => answer = "No answer came back. Try asking again.".into(),
+        _ => {}
     }
     notes.push(format!("cache read {cr} / write {cw} tok (uncached input {i})"));
     (
@@ -432,98 +561,172 @@ fn finish(model: String, stop: &str, text: String, usage: (u64, u64, u64, u64), 
     )
 }
 
-fn post(key: &str, body: &Value) -> Result<reqwest::blocking::Response, String> {
+fn post(key: &str, body: String) -> reqwest::Result<reqwest::blocking::Response> {
     reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())?
+        .timeout(Duration::from_secs(180)) // per read: the longest silence tolerated, not the whole answer
+        .build()?
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", key)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
         .header("anthropic-beta", "server-side-fallback-2026-07-01")
-        .body(body.to_string())
+        .body(body)
         .send()
-        .map_err(|e| format!("network: {e}"))
 }
 
-/// Failure of one round: `api` errors are real server answers (retrying without streaming is pointless).
+/// Failure of one round. `msg` is what the user reads; `retry_after` (seconds) is set when the failure is
+/// transient and one more attempt is worth it.
 pub struct StreamErr {
     pub msg: String,
-    pub api: bool,
+    pub retry_after: Option<u64>,
 }
 
-/// One request/response round: streaming, falling back to a plain request on a transport error.
+/// A plain sentence for an API failure (`status` 0 = an error event inside the stream).
+fn friendly_error(status: u16, kind: &str, msg: &str, retry_after: Option<u64>) -> String {
+    let low = msg.to_lowercase();
+    if status == 402 || kind == "billing_error" || low.contains("credit balance") {
+        return "Your Anthropic account is out of API credits. Add credits in the Claude Console, then try again.".into();
+    }
+    match (status, kind) {
+        (401, _) | (_, "authentication_error") => "Claude rejected the API key. Check the API key in Settings.".into(),
+        (403, _) | (_, "permission_error") => "This API key is not allowed to do that (403). Check its workspace and model access.".into(),
+        (413, _) | (_, "request_too_large") => "Too much was attached to one question. Remove a file or turn a sense off, then try again.".into(),
+        (429, _) | (_, "rate_limit_error") => match retry_after {
+            Some(s) => format!("Too many requests to Claude. Try again in {s} seconds."),
+            None => "Too many requests to Claude. Wait a moment, then try again.".into(),
+        },
+        (529, _) | (_, "overloaded_error") => "Claude is overloaded right now. Try again in a moment.".into(),
+        (500..=599, _) | (_, "api_error") => "Claude had a server error. Try again in a moment.".into(),
+        (0, _) => format!("Claude stopped the request: {msg}"),
+        _ => format!("Claude rejected the request ({status}): {msg}"),
+    }
+}
+
+/// Whether to try once more, and after how long.
+fn retry_wait(status: u16, kind: &str, retry_after: Option<u64>) -> Option<u64> {
+    let transient = matches!(status, 429 | 500 | 502 | 503 | 529) || matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error");
+    let wait = retry_after.unwrap_or(2);
+    (transient && wait <= 10).then_some(wait)
+}
+
+fn api_failure(status: u16, kind: &str, msg: &str, retry_after: Option<u64>) -> StreamErr {
+    crate::diag::event("api_error", json!({"status": status, "type": kind, "msg": msg}));
+    StreamErr { msg: friendly_error(status, kind, msg, retry_after), retry_after: retry_wait(status, kind, retry_after) }
+}
+
+fn send_failure(e: &reqwest::Error) -> StreamErr {
+    crate::diag::event("api_error", json!({"type": "network", "msg": e.to_string()}));
+    if e.is_timeout() {
+        StreamErr { msg: "Claude took too long to answer. Try again.".into(), retry_after: None }
+    } else {
+        StreamErr { msg: "No connection to Claude. Check your internet connection and try again.".into(), retry_after: e.is_connect().then_some(1) }
+    }
+}
+
+/// One round, retried once (still streaming) when the failure is transient and no text has arrived.
 fn http_round(key: &str, body: &Value, on_delta: &mut dyn FnMut(&str)) -> Result<StreamAcc, StreamErr> {
-    match stream_round(key, body, on_delta) {
-        Err(e) if !e.api => {
-            crate::diag::event("stream_fallback", json!({"err": e.msg}));
-            plain_round(key, body)
+    match stream_round(key, body, &mut *on_delta) {
+        Err(StreamErr { msg, retry_after: Some(wait) }) => {
+            crate::diag::event("stream_retry", json!({"err": msg, "wait_s": wait}));
+            let until = std::time::Instant::now() + Duration::from_secs(wait);
+            while std::time::Instant::now() < until && !cancelled() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if cancelled() {
+                return Ok(StreamAcc { cancelled: true, ..Default::default() });
+            }
+            stream_round(key, body, on_delta)
         }
         r => r,
     }
 }
 
+/// What the HTTP thread sends back.
+enum Wire {
+    Send(reqwest::Error),
+    Status(u16, Option<u64>, Value),
+    Line(std::io::Result<String>),
+}
+
+/// One streamed attempt, its usage recorded however it ends. The HTTP work runs on its own thread so a stop
+/// takes effect at once, even while nothing is arriving; that thread ends at its next read.
 fn stream_round(key: &str, body: &Value, on_delta: &mut dyn FnMut(&str)) -> Result<StreamAcc, StreamErr> {
     use std::io::{BufRead, BufReader};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
     let mut b = body.clone();
     b["stream"] = json!(true);
-    let resp = post(key, &b).map_err(|msg| StreamErr { msg, api: false })?;
-    let status = resp.status();
-    if !status.is_success() {
-        let v: Value = resp.json().unwrap_or(Value::Null);
-        return Err(StreamErr { msg: format!("API {status}: {}", v["error"]["message"].as_str().unwrap_or("unknown error")), api: true });
-    }
+    let (tx, rx) = channel::<Wire>();
+    let (key, payload) = (key.to_string(), b.to_string());
+    std::thread::spawn(move || {
+        let resp = match post(&key, payload) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(Wire::Send(e));
+                return;
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after: Option<u64> = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse().ok());
+            let v: Value = resp.json().unwrap_or(Value::Null);
+            let _ = tx.send(Wire::Status(status.as_u16(), retry_after, v));
+            return;
+        }
+        for line in BufReader::new(resp).lines() {
+            let failed = line.is_err();
+            if tx.send(Wire::Line(line)).is_err() || failed {
+                return;
+            }
+        }
+    });
     let mut acc = StreamAcc::default();
     let mut read_err: Option<String> = None;
-    for line in BufReader::new(resp).lines() {
-        match line {
-            Ok(l) => acc.feed_line(&l, on_delta),
-            Err(e) => {
+    loop {
+        if cancelled() {
+            acc.cancelled = true;
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Wire::Line(Ok(l))) => {
+                acc.feed_line(&l, on_delta);
+                if acc.done || acc.error.is_some() {
+                    break;
+                }
+            }
+            Ok(Wire::Line(Err(e))) => {
                 read_err = Some(format!("stream: {e}"));
                 break;
             }
-        }
-        if acc.done || acc.error.is_some() {
-            break;
+            Ok(Wire::Send(e)) => return Err(send_failure(&e)),
+            Ok(Wire::Status(status, retry_after, v)) => {
+                return Err(api_failure(status, v["error"]["type"].as_str().unwrap_or(""), v["error"]["message"].as_str().unwrap_or("unknown error"), retry_after));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    if let Some(e) = acc.error.take().or(read_err).or_else(|| (!acc.done).then(|| "stream ended early".to_string())) {
-        if acc.text.is_empty() {
-            return Err(StreamErr { msg: e, api: false });
+    if !acc.done {
+        // the final usage never arrived: estimate the output from the text that did
+        acc.output = acc.output.max(acc.text.chars().count() as u64 / 4);
+    }
+    record_usage(&acc);
+    if !acc.cancelled {
+        if let Some(e) = acc.error.take().or(read_err).or_else(|| (!acc.done).then(|| "stream ended early".to_string())) {
+            if acc.text.is_empty() {
+                if !acc.error_type.is_empty() {
+                    return Err(api_failure(0, &acc.error_type, &e, None));
+                }
+                crate::diag::event("api_error", json!({"type": "stream", "msg": e}));
+                // a long silence is not worth waiting out a second time
+                return Err(StreamErr { msg: "The connection to Claude dropped. Try again.".into(), retry_after: (!e.contains("timed out")).then_some(1) });
+            }
+            acc.interrupted = Some(e);
         }
-        acc.interrupted = Some(e);
     }
     if crate::diag::dev_on() {
         crate::diag::dev_json("response", &json!({"streamed": true, "stop": acc.stop, "blocks": acc.blocks, "usage": [acc.input, acc.output, acc.cache_read, acc.cache_write]}));
     }
     Ok(acc)
-}
-
-/// Non-streaming round.
-fn plain_round(key: &str, body: &Value) -> Result<StreamAcc, StreamErr> {
-    let api = |msg: String| StreamErr { msg, api: true };
-    let resp = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| api(e.to_string()))?
-        .post("https://api.anthropic.com/v1/messages")
-        .header("x-api-key", key)
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .header("anthropic-beta", "server-side-fallback-2026-07-01")
-        .body(body.to_string())
-        .send()
-        .map_err(|e| api(format!("network: {e}")))?;
-    let status = resp.status();
-    let v: Value = resp.json().map_err(|e| api(format!("bad response: {e}")))?;
-    if crate::diag::dev_on() {
-        crate::diag::dev_json("response", &v);
-    }
-    if !status.is_success() {
-        return Err(api(format!("API {status}: {}", v["error"]["message"].as_str().unwrap_or("unknown error"))));
-    }
-    Ok(acc_from_message(&v))
 }
 
 pub struct LoopOut {
@@ -533,6 +736,7 @@ pub struct LoopOut {
     pub usage: (u64, u64, u64, u64),
     pub notes: Vec<String>,
     pub tool_calls: usize,
+    pub cost: f64,
 }
 
 pub type Transport<'a> = dyn FnMut(&Value, &mut dyn FnMut(&str)) -> Result<StreamAcc, StreamErr> + 'a;
@@ -565,13 +769,17 @@ fn run_tool(u: &ToolUse, runner: &mut Runner) -> Value {
     }
 }
 
-/// The manual tool loop. Each round's assistant content is appended exactly as returned, followed by one user message
-/// holding the tool_result blocks. `tool_choice` stays auto. After `MAX_TOOL_ROUNDS` further tool requests are
-/// answered with an error and one last round is made so the model can answer from what it has.
+/// The manual tool loop. Each round's assistant content is appended as returned (see `replayable`), followed by one
+/// user message holding the tool_result blocks. `tool_choice` stays auto. After `MAX_TOOL_ROUNDS` further tool
+/// requests are answered with an error and one last round is made so the model can answer from what it has.
 pub fn run_loop(mut body: Value, transport: &mut Transport, runner: &mut Runner, on_delta: &mut dyn FnMut(&str), on_status: &mut dyn FnMut(&str)) -> Result<LoopOut, String> {
-    let mut out = LoopOut { text: String::new(), stop: String::new(), model: String::new(), usage: (0, 0, 0, 0), notes: vec![], tool_calls: 0 };
+    let mut out = LoopOut { text: String::new(), stop: String::new(), model: String::new(), usage: (0, 0, 0, 0), notes: vec![], tool_calls: 0, cost: 0.0 };
     let (mut tool_rounds, mut exhausted) = (0usize, false);
     loop {
+        if tool_rounds > 0 && cancelled() {
+            out.stop = "cancelled".into();
+            break;
+        }
         let sep = !out.text.is_empty() && !out.text.ends_with(char::is_whitespace);
         let mut need_sep = sep;
         let mut wrapped = |d: &str| {
@@ -581,7 +789,16 @@ pub fn run_loop(mut body: Value, transport: &mut Transport, runner: &mut Runner,
             }
             on_delta(d);
         };
-        let acc = transport(&body, &mut wrapped).map_err(|e| e.msg)?;
+        let acc = match transport(&body, &mut wrapped) {
+            Ok(a) => a,
+            // a later round failed: keep what the user has already read
+            Err(e) if !out.text.trim().is_empty() => {
+                out.notes.push(format!("answer interrupted: {}", e.msg));
+                out.stop = "interrupted".into();
+                break;
+            }
+            Err(e) => return Err(e.msg),
+        };
         if sep && !acc.text.is_empty() {
             out.text.push_str("\n\n");
         }
@@ -592,8 +809,16 @@ pub fn run_loop(mut body: Value, transport: &mut Transport, runner: &mut Runner,
         }
         out.usage = (out.usage.0 + acc.input, out.usage.1 + acc.output, out.usage.2 + acc.cache_read, out.usage.3 + acc.cache_write);
         crate::diag::event("ask_round", json!({"round": tool_rounds, "stop": acc.stop, "input": acc.input, "output": acc.output, "cache_read": acc.cache_read, "cache_write": acc.cache_write}));
+        out.cost += round_cost(&acc);
+        if acc.cancelled {
+            out.stop = "cancelled".into();
+            break;
+        }
         if let Some(e) = &acc.interrupted {
             out.notes.push(format!("answer interrupted: {e}"));
+            if out.stop.is_empty() {
+                out.stop = "interrupted".into();
+            }
         }
         let uses = acc.tool_uses();
         if acc.stop != "tool_use" || uses.is_empty() {
@@ -631,13 +856,19 @@ pub fn run_loop(mut body: Value, transport: &mut Transport, runner: &mut Runner,
         if let Some(last) = results.last_mut() {
             last["cache_control"] = json!({"type":"ephemeral"});
         }
-        msgs.push(json!({"role":"assistant","content": acc.blocks}));
+        msgs.push(json!({"role":"assistant","content": replayable(&acc.blocks)}));
         msgs.push(json!({"role":"user","content": results}));
     }
     if out.text.trim().is_empty() && out.stop == "tool_use" {
         out.text = "I could not finish looking that up.".into();
     }
     on_status("");
+    if out.stop == "cancelled" {
+        if out.text.trim().is_empty() {
+            return Err(STOPPED.into());
+        }
+        out.notes.push("stopped".into());
+    }
     Ok(out)
 }
 
@@ -974,12 +1205,73 @@ data: {{\"type\":\"message_stop\"}}\n")
         assert_eq!((out.stop.as_str(), out.tool_calls), ("max_tokens", 0));
     }
 
+    // ---- stop, failures, fallback
+    // (stopping is simulated through the accumulator: the global flag would leak into tests running in parallel)
+
+    fn partial(text: &str, cancelled: bool) -> StreamAcc {
+        StreamAcc { text: text.into(), cancelled, ..Default::default() }
+    }
+
     #[test]
-    fn non_streamed_message_converts_to_acc() {
-        let v = json!({"model":"m","stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":6},
-            "content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"t","name":"search_memory","input":{"query":"a"}}]});
-        let a = acc_from_message(&v);
-        assert_eq!((a.text.as_str(), a.stop.as_str(), a.tool_uses().len()), ("hi", "tool_use", 1));
-        assert_eq!(a.tool_uses()[0].input, json!({"query":"a"}));
+    fn stopped_round_keeps_partial_text_or_errs() {
+        let run = |text: &str| {
+            let mut t = |_: &Value, _: &mut dyn FnMut(&str)| -> Result<StreamAcc, StreamErr> { Ok(partial(text, true)) };
+            run_loop(json!({"messages":[]}), &mut t, &mut |_: &str, _: &Value| Ok(String::new()), &mut |_| {}, &mut |_| {})
+        };
+        let out = run("Half an ans").unwrap();
+        assert_eq!((out.text.as_str(), out.stop.as_str()), ("Half an ans", "cancelled"));
+        assert!(out.notes.iter().any(|n| n == "stopped"));
+        assert_eq!(run("").err().as_deref(), Some("Stopped"));
+    }
+
+    #[test]
+    fn later_round_failure_keeps_earlier_text() {
+        let mut n = 0;
+        let mut t = |_: &Value, d: &mut dyn FnMut(&str)| -> Result<StreamAcc, StreamErr> {
+            n += 1;
+            if n == 1 { Ok(feed(TOOL_SSE, d)) } else { Err(StreamErr { msg: "boom".into(), retry_after: None }) }
+        };
+        let out = run_loop(build_body("q", &Senses { memory_index: Some("i".into()), ..Default::default() }), &mut t, &mut |_: &str, _: &Value| Ok("r".into()), &mut |_| {}, &mut |_| {}).unwrap();
+        assert_eq!((out.text.as_str(), out.stop.as_str()), ("Checking.", "interrupted"));
+        assert!(out.cost > 0.0);
+    }
+
+    #[test]
+    fn early_stops_are_visible_in_the_answer() {
+        let fin = |stop: &str, text: &str| finish("m".into(), stop, text.into(), (1, 1, 0, 0), vec![], std::time::Instant::now()).0.answer;
+        assert_eq!(fin("max_tokens", "Half"), "Half\n\n(answer cut off)");
+        assert!(fin("max_tokens", "").contains("cut off"));
+        assert!(fin("interrupted", "```sql\nSELECT").contains("\n```\n\n(answer cut off)"));
+        assert_eq!(fin("max_tokens", "Done.\nFollow-ups: a? | b"), "Done.\nFollow-ups: a? | b");
+        assert!(fin("end_turn", "").starts_with("No answer"));
+    }
+
+    #[test]
+    fn errors_are_plain_and_retry_only_when_transient() {
+        assert!(friendly_error(401, "authentication_error", "invalid x-api-key", None).contains("API key"));
+        assert!(friendly_error(400, "invalid_request_error", "Your credit balance is too low", None).contains("credits"));
+        assert!(friendly_error(0, "overloaded_error", "Overloaded", None).contains("overloaded"));
+        assert!(friendly_error(429, "rate_limit_error", "x", Some(30)).contains("30 seconds"));
+        assert_eq!(retry_wait(529, "overloaded_error", None), Some(2));
+        assert_eq!(retry_wait(429, "rate_limit_error", Some(30)), None);
+        assert_eq!(retry_wait(400, "invalid_request_error", None), None);
+    }
+
+    #[test]
+    fn fallback_attempts_are_priced_and_replayed_correctly() {
+        let blocks = [
+            json!({"type":"thinking","thinking":"","signature":"a"}),
+            json!({"type":"text","text":"Hel"}),
+            json!({"type":"tool_use","id":"old","name":"search_memory","input":{}}),
+            json!({"type":"fallback","from":{"model":"claude-sonnet-5-5"},"to":{"model":"claude-opus-4-8"}}),
+            json!({"type":"tool_use","id":"new","name":"search_memory","input":{}}),
+        ];
+        let kept: Vec<String> = replayable(&blocks).iter().map(|b| b["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kept, vec!["text", "fallback", "tool_use"]);
+        let acc = StreamAcc { blocks: blocks.to_vec(), ..Default::default() };
+        assert_eq!(acc.tool_uses().iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), vec!["new"]);
+        let mut a = StreamAcc::default();
+        a.feed_line(r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10,"iterations":[{"type":"message","model":"claude-sonnet-5-5","input_tokens":1000000,"output_tokens":0},{"type":"fallback_message","model":"claude-opus-4-8","input_tokens":1000000,"output_tokens":0}]}}"#, &mut |_| {});
+        assert!((round_cost(&a) - 7.0).abs() < 1e-9, "{}", round_cost(&a));
     }
 }

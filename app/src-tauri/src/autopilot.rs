@@ -41,6 +41,9 @@ const MAX_CHECKS_PER_HOUR: usize = 12;
 const KEEP_FOR: Duration = Duration::from_secs(900);
 /// After an auto-stop the same sense is not auto-started again for this long (a meeting still can).
 const SUPPRESS_FOR: Duration = Duration::from_secs(600);
+/// After the user turns a sense off (or pauses all) nothing auto-starts it this long, meetings included; a meeting
+/// that is running keeps extending it.
+const HOLD_FOR: Duration = Duration::from_secs(900);
 const ASKED_WINDOW_S: u64 = 900;
 const AWAY_S: u64 = 1800;
 /// Minimum transcript text in the last 60 s before a check is worth asking.
@@ -216,6 +219,8 @@ pub struct Pilot {
     checks: VecDeque<Instant>,
     snooze_until: Option<Instant>,
     suppress: [Option<Instant>; 2],
+    /// the user said off
+    held: [Option<Instant>; 2],
     last_tpm: [f64; 2],
 }
 
@@ -336,8 +341,11 @@ impl Pilot {
     pub fn snoozed(&self, now: Instant) -> bool {
         self.snooze_until.is_some_and(|u| u > now)
     }
-    /// Auto mode may start `sense` now? (A meeting always may; a recent auto-stop / stop-all blocks the rest.)
+    /// Auto mode may start `sense` now? (Never right after the user turned it off; after an auto-stop only a meeting.)
     pub fn allow_auto_on(&self, i: usize, meeting: bool, now: Instant) -> bool {
+        if self.held[i].is_some_and(|u| u > now) {
+            return false;
+        }
         meeting || self.suppress[i].is_none_or(|u| u <= now)
     }
     /// The user switched a sense by hand: it is theirs from now on.
@@ -345,12 +353,16 @@ impl Pilot {
         self.t[i] = Track::default();
         if on {
             self.suppress[i] = None;
+            self.held[i] = None;
+        } else {
+            self.held[i] = Some(Instant::now() + HOLD_FOR);
         }
     }
     pub fn stop_all(&mut self, now: Instant) {
         for i in 0..2 {
             self.t[i] = Track::default();
-            self.suppress[i] = Some(now + Duration::from_secs(900));
+            self.suppress[i] = Some(now + HOLD_FOR);
+            self.held[i] = Some(now + HOLD_FOR);
         }
     }
     pub fn pin(&mut self, i: usize, on: bool, sense_on: bool) -> Result<Vec<Act>, String> {
@@ -403,6 +415,13 @@ impl Pilot {
     pub fn step(&mut self, s: &Sig) -> Vec<Act> {
         let mut out = vec![];
         let now = s.now;
+        if s.meeting.is_some() {
+            for u in self.held.iter_mut().flatten() {
+                if *u > now {
+                    *u = (*u).max(now + HOLD_FOR);
+                }
+            }
+        }
         if !s.cfg.enabled {
             for tr in &mut self.t {
                 tr.low = false;
@@ -661,11 +680,37 @@ pub fn user_set(sense: &str, on: bool) {
     if let Some(i) = idx_of_sense(sense) {
         pilot().lock().user_set(i, on);
         LOW[i].store(false, Ordering::Relaxed);
+        crate::hints::release(SENSES[i]); // theirs now: the auto-release no longer applies
+    }
+}
+
+/// Pause all: auto mode must not turn things straight back on.
+pub(crate) fn suppress_all() {
+    pilot().lock().stop_all(Instant::now());
+    for l in &LOW {
+        l.store(false, Ordering::Relaxed);
+    }
+    for s in SENSES {
+        crate::hints::release(s);
+    }
+}
+
+/// Source hints were switched off, so ticks stop: forget everything autopilot was tracking.
+pub(crate) fn disable() {
+    pilot().lock().t = Default::default();
+    for l in &LOW {
+        l.store(false, Ordering::Relaxed);
+    }
+    if ACTIVE.swap(false, Ordering::Relaxed) {
+        crate::orb::set_auto(false);
     }
 }
 
 /// hints.rs asks before auto-starting `sense`.
 pub fn allow_auto_on(sense: &str, meeting: bool) -> bool {
+    if crate::orb::locked() {
+        return false;
+    }
     match idx_of_sense(sense) {
         Some(i) => pilot().lock().allow_auto_on(i, meeting, Instant::now()),
         None => true,

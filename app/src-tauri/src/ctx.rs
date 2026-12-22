@@ -13,6 +13,10 @@ fn est(chars: usize) -> u64 {
     chars.div_ceil(4) as u64
 }
 
+pub fn is_pinned(path: &str) -> bool {
+    PINS.lock().iter().any(|p| p == path)
+}
+
 /// A friendlier app name: "Code.exe" -> "Code", "msedge" -> "Edge".
 pub fn pretty_app(a: &str) -> String {
     let a = a.trim_end_matches(".exe").trim_end_matches(".EXE");
@@ -117,17 +121,24 @@ pub fn ctx_remove_file(st: State<'_, Arc<AppState>>, path: String) -> Vec<Value>
     files_json(&st)
 }
 
-/// After a successful ask: unpinned files were used once and leave the tray.
+/// The tray after an ask: an unpinned file that was sent has been used once and leaves; files that were not sent
+/// (dropped while the answer was generating, or excluded from that ask) stay.
+fn keep_after_ask(path: &str, pins: &[String], sent: &[String]) -> bool {
+    pins.iter().any(|p| p == path) || !sent.iter().any(|p| p == path)
+}
+
+/// After a successful ask; `sent` = paths of the files that ask included.
 #[tauri::command]
-pub fn ctx_after_ask(st: State<'_, Arc<AppState>>) -> Vec<Value> {
+pub fn ctx_after_ask(st: State<'_, Arc<AppState>>, sent: Vec<String>) -> Vec<Value> {
     let pins = PINS.lock().clone();
-    st.files.lock().retain(|i| pins.contains(&i.path));
+    st.files.lock().retain(|i| keep_after_ask(&i.path, &pins, &sent));
     files_json(&st)
 }
 
-/// New chat: store the current one in memory, clear the thread, files and pins.
+/// New chat: store the current one in memory, clear the thread, files and pins. An answer still generating is stopped.
 #[tauri::command]
 pub fn ctx_new_chat(app: AppHandle, st: State<'_, Arc<AppState>>) {
+    crate::ask::cancel(); // harmless when idle: every ask resets the flag as it starts
     crate::thread::remember_app(&app);
     crate::thread::save_and_clear(&st);
     st.files.lock().clear();
@@ -137,6 +148,9 @@ pub fn ctx_new_chat(app: AppHandle, st: State<'_, Arc<AppState>>) {
 /// "Continue this chat": the current chat is stored, then the old one's Q&A becomes the new thread's prior turns.
 #[tauri::command]
 pub fn chat_continue(app: AppHandle, st: State<'_, Arc<AppState>>, kind: String, id: i64) -> Result<(), String> {
+    if crate::ask::in_flight() || crate::thread::awaiting_answer(&st) {
+        return Err("Wait for the current answer to finish, or stop it first.".into());
+    }
     let turns = crate::chats::chat_turns(&kind, id)?;
     if turns.is_empty() {
         return Err("nothing to continue".into());
@@ -145,8 +159,22 @@ pub fn chat_continue(app: AppHandle, st: State<'_, Arc<AppState>>, kind: String,
     crate::thread::save_and_clear(&st);
     for (role, text) in turns {
         let hist = if role == "user" { crate::thread::user_hist("", &text) } else { String::new() };
-        crate::thread::push(&st, &role, text, None, hist);
+        // already in memory.db: never saved again, so their retention clock is not restarted
+        crate::thread::push_stored(&st, &role, text, hist);
     }
     crate::diag::event("chat_continue", json!({"kind": kind}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_sent_unpinned_files_leave_the_tray() {
+        let pins = vec!["p".to_string()];
+        let sent = vec!["p".to_string(), "a".to_string()];
+        assert!(keep_after_ask("p", &pins, &sent)); // pinned
+        assert!(!keep_after_ask("a", &pins, &sent)); // sent once
+        assert!(keep_after_ask("late", &pins, &sent)); // added during the ask
+    }
 }

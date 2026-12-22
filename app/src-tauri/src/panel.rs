@@ -342,6 +342,12 @@ fn sync(app: &AppHandle, focus: bool) {
     }
 }
 
+/// WebView2 arguments for both windows (they must be identical). The first flag and the autoplay one are wry's own
+/// defaults, which passing arguments replaces. The rest roughly halve the windows' memory: no separate GPU process,
+/// one shared page process, and a smaller JavaScript heap.
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required \
+     --in-process-gpu --renderer-process-limit=1 --js-flags=--optimize-for-size";
+
 fn create(app: &AppHandle) {
     {
         let st = app.state::<Arc<crate::AppState>>().inner().clone();
@@ -363,6 +369,7 @@ fn create(app: &AppHandle) {
         .maximizable(false)
         .minimizable(false)
         .focused(false)
+        .additional_browser_args(BROWSER_ARGS)
         .background_color(Color(0, 0, 0, 0))
         .visible(false)
         .on_page_load(|_, p| {
@@ -831,6 +838,7 @@ pub fn open_settings(app: &AppHandle, section: Option<String>) {
             .inner_size(920.0, 680.0)
             .min_inner_size(700.0, 480.0)
             .center()
+            .additional_browser_args(BROWSER_ARGS)
             .background_color(Color(9, 20, 29, 255))
             .build();
         crate::diag::event("settings_open", json!({"ms": t0.elapsed().as_millis() as u64, "ok": r.is_ok()}));

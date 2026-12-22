@@ -14,7 +14,24 @@ pub type Slot = Arc<Mutex<Option<Arc<Stt>>>>;
 
 /// Threads per recognizer: ADSUM_STT_THREADS (dev) else the tuned default.
 fn threads(moonshine: bool) -> i32 {
-    std::env::var("ADSUM_STT_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(if moonshine { 2 } else { 4 })
+    std::env::var("ADSUM_STT_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(if moonshine { 1 } else { 2 })
+}
+
+/// onnxruntime options sherpa reads from "cpu:<file>". Without the memory pool each model holds about 20% less with
+/// the same output; without spinning, idle threads stop burning CPU between operations.
+const ORT_OPTIONS: &str = "EnableCpuMemArena=0\nEnableMemPattern=0\nSessionConfig.session.intra_op.allow_spinning=0\n";
+
+/// Provider string: ADSUM_STT_PROVIDER (dev), else the CPU with ORT_OPTIONS.
+fn provider() -> String {
+    if let Ok(p) = std::env::var("ADSUM_STT_PROVIDER") {
+        return p;
+    }
+    let file = models_dir().map(|d| d.join("ort-cpu.cfg"));
+    // sherpa ends the process if it cannot open the file, and opens it by a narrow path: ASCII and present, or plain cpu
+    match file.as_ref().and_then(|f| f.to_str().filter(|s| s.is_ascii()).map(|s| (f, s))) {
+        Some((f, s)) if std::fs::read_to_string(f).is_ok_and(|t| t == ORT_OPTIONS) || std::fs::write(f, ORT_OPTIONS).is_ok() => format!("cpu:{s}"),
+        _ => "cpu".into(),
+    }
 }
 
 enum Engine {
@@ -126,7 +143,7 @@ fn load_online(dir: &Path) -> Option<Result<Stt, String>> {
     let mc = &mut cfg.model_config;
     mc.tokens = pick(dir, &["tokens.txt"]);
     mc.num_threads = threads(false);
-    mc.provider = Some("cpu".into());
+    mc.provider = Some(provider());
     mc.transducer.encoder = Some(e);
     mc.transducer.decoder = Some(d);
     mc.transducer.joiner = Some(j);
@@ -144,7 +161,7 @@ pub fn load(dir: &Path) -> Result<Stt, String> {
     let mc = &mut cfg.model_config;
     mc.tokens = pick(dir, &["tokens.txt"]);
     mc.num_threads = threads(false);
-    mc.provider = Some("cpu".into());
+    mc.provider = Some(provider());
     if let (Some(e), Some(d), Some(j)) = (
         pick(dir, &["encoder.int8.onnx", "encoder.onnx"]),
         pick(dir, &["decoder.int8.onnx", "decoder.onnx"]),
@@ -158,7 +175,7 @@ pub fn load(dir: &Path) -> Result<Stt, String> {
         cfg.decoding_method = Some("greedy_search".into());
     } else if let Some(pre) = pick(dir, &["preprocess.onnx"]) {
         // Moonshine v1 layout
-        mc.num_threads = threads(true); // 2 threads: same RTF as 4, 1 thread is 2.4x slower
+        mc.num_threads = threads(true); // 1 thread: 40% of the CPU time of 2, a segment takes about 1.3x as long
         mc.moonshine.preprocessor = Some(pre);
         mc.moonshine.encoder = pick(dir, &["encode.int8.onnx", "encode.onnx"]);
         mc.moonshine.uncached_decoder = pick(dir, &["uncached_decode.int8.onnx", "uncached_decode.onnx"]);
@@ -180,10 +197,16 @@ impl Stt {
         match &self.rec {
             Engine::Worker(w) => (w.transcribe(0, samples), None),
             Engine::Offline(rec) => {
-                let s = rec.create_stream();
-                s.accept_waveform(16_000, samples);
-                rec.decode(&s);
-                (s.get_result().map(|r| r.text.trim().to_string()).unwrap_or_default(), None)
+                let parts: Vec<String> = split_at_pauses(samples)
+                    .into_iter()
+                    .filter_map(|c| {
+                        let s = rec.create_stream();
+                        s.accept_waveform(16_000, c);
+                        rec.decode(&s);
+                        s.get_result().map(|r| r.text.trim().to_string()).filter(|t| !t.is_empty())
+                    })
+                    .collect();
+                (parts.join(" "), None)
             }
             Engine::Online(rec) => {
                 // Feed 100 ms chunks, decode whenever ready; track when text first appears and how long each chunk takes.
@@ -221,6 +244,40 @@ impl Stt {
                 (text, Some(note))
             }
         }
+    }
+}
+
+/// Pieces of at most 8 s, cut at the quietest 100 ms after the 5 s mark. onnxruntime keeps memory in proportion to
+/// the longest audio it has decoded: 30 s at once costs Moonshine Tiny ~590 MB against ~210 MB.
+fn split_at_pauses(samples: &[f32]) -> Vec<&[f32]> {
+    const MAX: usize = 8 * 16_000;
+    const MIN: usize = 5 * 16_000;
+    const WIN: usize = 1600;
+    let mut out = Vec::new();
+    let mut rest = samples;
+    while rest.len() > MAX {
+        let energy = |i: usize| rest[i..i + WIN].iter().map(|v| v * v).sum::<f32>();
+        let cut = (MIN..=MAX - WIN).step_by(WIN).min_by(|a, b| energy(*a).total_cmp(&energy(*b))).unwrap_or(MAX - WIN) + WIN / 2;
+        out.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    out.push(rest);
+    out
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_at_pauses;
+
+    #[test]
+    fn long_audio_is_cut_at_the_pause_and_nothing_is_lost() {
+        let mut a = vec![0.5f32; 20 * 16_000];
+        a[6 * 16_000..6 * 16_000 + 3200].fill(0.0);
+        let parts = split_at_pauses(&a);
+        assert!(parts.iter().all(|p| p.len() <= 8 * 16_000));
+        assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), a.len());
+        assert!((6 * 16_000..6 * 16_000 + 3200).contains(&parts[0].len()));
+        assert_eq!(split_at_pauses(&a[..16_000]).len(), 1);
     }
 }
 

@@ -66,6 +66,15 @@ pub fn worker_main(args: &[String]) {
         }
     };
     say(serde_json::json!({"ready": true, "model": m.model_name, "load_ms": t0.elapsed().as_millis() as u64}).to_string());
+    // one decode at a time: mic and system audio decoding together doubles the CPU peak and grows the arena
+    let (jobs, queue) = channel::<(u32, Vec<f32>)>();
+    std::thread::spawn(move || {
+        for (id, samples) in queue {
+            let t = Instant::now();
+            let text = m.transcribe(&samples);
+            say(serde_json::json!({"id": id, "text": text, "ms": t.elapsed().as_millis() as u64}).to_string());
+        }
+    });
     let mut stdin = BufReader::new(std::io::stdin().lock());
     loop {
         let mut len = [0u8; 4];
@@ -83,12 +92,9 @@ pub fn worker_main(args: &[String]) {
         let Some((kind, id, _ch, samples)) = decode_frame(&buf) else { break };
         match kind {
             KIND_SEG => {
-                let (m, say) = (m.clone(), say.clone());
-                std::thread::spawn(move || {
-                    let t = Instant::now();
-                    let text = m.transcribe(&samples);
-                    say(serde_json::json!({"id": id, "text": text, "ms": t.elapsed().as_millis() as u64}).to_string());
-                });
+                if jobs.send((id, samples)).is_err() {
+                    break;
+                }
             }
             _ => break,
         }

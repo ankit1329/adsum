@@ -418,7 +418,8 @@ function syncCamera(): Promise<boolean> {
   }
   if (stream) return Promise.resolve(true);
   camPending ??= navigator.mediaDevices
-    .getUserMedia({ video: { width: 640, height: 480 } })
+    // one frame is sent per question: the preview does not need 30 fps
+    .getUserMedia({ video: { width: 640, height: 480, frameRate: { ideal: 10 } } })
     .then((s) => {
       // turned off while the camera was still starting
       if (!flags.camera) s.getTracks().forEach((t) => t.stop());
@@ -844,7 +845,8 @@ async function send(text?: string) {
   const sent = flags.files ? (ctx?.files.map((f) => f.path) ?? []) : [];
   let id: number | undefined;
   try {
-    if (camPending) await camPending;
+    // a camera held by another app can take forever to start: ask without a frame rather than hang
+    if (camPending) await Promise.race([camPending, new Promise((r) => setTimeout(r, 3000))]);
     if (stopRequested) throw "Stopped"; // pressed while the camera was starting: nothing was sent yet
     const r = await invoke<AskRes>("ask", { question, cameraJpegB64: excluded.has("camera") ? null : grabCamera(), exclude: ex });
     id = live?.id ?? [...turns].reverse().find((t) => t.role === "assistant")?.ts;
@@ -1310,6 +1312,7 @@ function chip(icon: string, name: string, sub: string, id: string | null, title:
   const d = document.createElement("span");
   const off = id !== null && excluded.has(id);
   d.className = `chip ${cls}${off ? " off" : ""}`;
+  d.dataset.k = id ?? name;
   d.title = off ? `${title} (left out of the next ask)` : title;
   d.innerHTML = `${icon}<span class="nm">${esc(name)}</span>${sub ? `<span class="sub">${esc(sub)}</span>` : ""}`;
   extra?.(d);
@@ -1326,9 +1329,12 @@ function chip(icon: string, name: string, sub: string, id: string | null, title:
   }
   return d;
 }
+// reused across renders: a new video element per refresh costs memory
+const chipVideo = Object.assign(document.createElement("video"), { muted: true, autoplay: true, playsInline: true });
 function renderTray() {
   const box = $("chips");
   const tray = $("tray");
+  const had = new Set(Array.from(box.children, (e) => (e as HTMLElement).dataset.k));
   box.replaceChildren();
   let est = Math.ceil(q.value.length / 4);
   const c = ctx;
@@ -1374,12 +1380,8 @@ function renderTray() {
     if (c.camera || flags.camera) {
       box.append(
         chip(I.camera, "Camera", "frame", "camera", "A camera frame is attached", (el) => {
-          const v = document.createElement("video");
-          v.muted = true;
-          v.autoplay = true;
-          v.playsInline = true;
-          v.srcObject = stream;
-          el.querySelector("svg")?.replaceWith(v);
+          if (chipVideo.srcObject !== stream) chipVideo.srcObject = stream;
+          el.querySelector("svg")?.replaceWith(chipVideo);
         }, "cam"),
       );
       if (!excluded.has("camera")) est += 1500;
@@ -1389,6 +1391,8 @@ function renderTray() {
       if (!excluded.has("history")) est += c.history.tokens;
     }
   }
+  // only chips that just appeared bounce in; the tray refreshes every couple of seconds while transcribing
+  for (const el of Array.from(box.children) as HTMLElement[]) if (had.has(el.dataset.k)) el.style.animation = "none";
   const any = box.children.length > 0;
   tray.classList.toggle("none", !any);
   // fullness ring: estimated tokens vs the thread cap, coloured by the monthly budget too

@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/ankit1329/adsum/actions/workflows/ci.yml"><img src="https://github.com/ankit1329/adsum/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/status-early%20preview-FF8559" alt="Status: early preview">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-14C8BD" alt="Platform: Windows 10 and 11">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%202-16344A" alt="Built with Rust and Tauri 2">

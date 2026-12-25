@@ -158,6 +158,10 @@ The thinking behind the product is in [docs/vision.md](docs/vision.md). Changes 
 
 Bug reports are the most useful thing right now. This is a part-time project, so replies can take a while. See [CONTRIBUTING.md](CONTRIBUTING.md) to set up a development build, and [SECURITY.md](SECURITY.md) to report a vulnerability privately.
 
+## Licence
+
+No open-source licence has been chosen yet. You are welcome to read the code and build it to try it out, but all other rights are reserved.
+
 ## Credits
 
 Built on [Tauri](https://tauri.app/), [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), [Moonshine](https://github.com/moonshine-ai/moonshine), [NVIDIA Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) and [SQLite](https://sqlite.org/).

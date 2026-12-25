@@ -1,0 +1,52 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please leave out anything private, such as transcripts, screenshots of other people's messages, or your API key.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where?
+      options:
+        - Orb or tray
+        - Ask window
+        - Settings
+        - Microphone or system audio
+        - Screen
+        - Camera
+        - Files
+        - Memory or chat history
+        - Auto mode or hints
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: often
+    attributes:
+      label: How often?
+      options: [Every time, Sometimes, Once]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The commit you built, and your Windows version
+      placeholder: 1f2c2b8, Windows 11 25H2
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error text or log lines
+      description: Optional. Check them for private content first.
+      render: text

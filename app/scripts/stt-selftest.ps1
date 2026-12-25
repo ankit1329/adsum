@@ -1,4 +1,4 @@
-# Runs the spike self-test while Windows speaks a sentence through the speakers,
+# Runs the self-test while Windows speaks a sentence through the speakers,
 # and samples the process's CPU time and peak private memory.
 param([string]$ModelsDir = '')
 $ErrorActionPreference = 'Stop'

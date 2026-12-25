@@ -6,7 +6,7 @@
 //! segments by time, and cleared when the meeting or the sense ends. No identities are stored, no audio is analysed
 //! per person. Chat/message elements are deny-listed: their names are never read, logged or kept.
 //!
-//! Everything Monday's live test may need to change is in `PAT` below (role + id/class/name substring patterns).
+//! Everything a Teams update may break is in `PAT` below (role + id/class/name substring patterns).
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -37,7 +37,7 @@ pub struct Patterns {
     pub not_speaking: &'static [&'static str],
     /// name substring giving "<who> is presenting"
     pub presenting: &'static [&'static str],
-    /// id/class substrings worth logging as hints for Monday (diagnostics only)
+    /// id/class substrings worth logging as hints (diagnostics only)
     pub hint: &'static [&'static str],
 }
 

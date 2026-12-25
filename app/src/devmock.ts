@@ -12,7 +12,7 @@ if (import.meta.env.DEV && !W.__TAURI_INTERNALS__) {
   const now = Date.now();
   const st: Any = {
     flags: { mic: qs.has("audio"), sys: qs.has("audio"), screen: true, camera: false, files: qs.has("files") },
-    settings: { user_name: "Ankit", assistant_name: "Adsum", captions: true, memory: true, surface_free: false, tier: "auto", recheck: false, glossary: "Priya, Daniel", budget_usd: 40, block_list: "1password\nbank", debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint", hint_audio: "hint", memory_days: 90, orb_opacity: 90 },
+    settings: { user_name: "Alex", assistant_name: "Adsum", captions: true, memory: true, surface_free: false, tier: "auto", recheck: false, glossary: "Priya, Daniel", budget_usd: 40, block_list: "1password\nbank", debug: false, debug_content: false, developer: false, hints: true, hint_meeting: "hint", hint_audio: "hint", memory_days: 90, orb_opacity: 90, quick_actions: ["What's on my screen? Explain it briefly.", "Summarise the meeting so far: key points and decisions.", "Draft a short reply to the message on my screen."] },
     key: !qs.has("nokey"),
     usage: { today: 0.42, month: 6.1, budget: 40, pct: 15.25, exhausted: false },
     stt: "STT ready (tiny)",
@@ -80,7 +80,7 @@ if (import.meta.env.DEV && !W.__TAURI_INTERNALS__) {
   const hotkeys = () => [
     { id: "main", label: "Summon / focus Adsum (again: back to your previous window)", default: "Ctrl+Alt+A", value: "Ctrl+Alt+A", registered: true },
     { id: "pause", label: "Pause / resume all senses", default: "Ctrl+Alt+P", value: "Ctrl+Alt+P", registered: true },
-    { id: "mic", label: "Toggle microphone", default: "Ctrl+Alt+1", value: "Ctrl+Alt+1", registered: false },
+    { id: "mic", label: "Toggle microphone", default: "Ctrl+Alt+1", value: "Ctrl+Alt+1", registered: true },
   ];
   const addFiles = (names: string[]) => {
     for (const name of names) files.push({ name, path: `C:/x/${name}`, kind: name.split(".").pop() ?? "", size: 24000, text: !name.endsWith(".zip"), truncated: false, excerpt: false, pinned: false, tokens: 900, image: false });
@@ -100,7 +100,7 @@ if (import.meta.env.DEV && !W.__TAURI_INTERNALS__) {
     surface_state: () => ({ open: qs.has("open"), visible: true, up: true, left: true }),
     surface_size: () => ({ open: true, up: true, left: true }),
     preview_context: () => ({
-      screen: st.flags.screen ? { app: "Code", title: "surface.ts - adsum - Visual Studio Code", blocked: false, tokens: 2000 } : null,
+      screen: st.flags.screen ? { app: "Code", title: "active_users.sql - Visual Studio Code", blocked: false, tokens: 2000 } : null,
       files: st.flags.files ? files : [],
       transcript: st.flags.mic || st.flags.sys ? { lines: 34, summary: true, tokens: 2100 } : null,
       memory: null,

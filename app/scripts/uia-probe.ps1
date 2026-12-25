@@ -8,7 +8,7 @@
   Privacy: element Name text is NEVER printed, except for elements whose AutomationId /
   ClassName / Name-less role hints suggest roster/tile/caption/presenter/speaking, truncated to 40
   chars. Elements whose id/class hint at chat/message content are never printed by name.
-  Output goes to the console and (with -Meeting) to a log in the scratchpad only.
+  Output goes to the console and (with -Meeting) to a log in the temp folder only.
 
   Modes
     (default)   one structural pass: counts by control type/framework/depth, sample of interesting nodes.

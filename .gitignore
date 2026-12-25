@@ -1,25 +1,14 @@
-node_modules
-target
-.env*
-dist
-
-.models/
-app/src-tauri/target-dev/
-app/src-tauri/target-meet/
-app/src-tauri/target-cost/
-app/src-tauri/target-screen/
-app/src-tauri/target-diag/
-app/src-tauri/target-hints/
-app/src-tauri/target-wire/
-app/src-tauri/target-mem/
-app/src-tauri/target-files/
-app/src-tauri/target-ui/
-app/src-tauri/target-thread/
-app/src-tauri/target-orb/
-app/src-tauri/target-recall/
-app/src-tauri/target-redesign/
-app/src-tauri/target-auto/
-app/src-tauri/target-sttw/
-.claude/
+# Dependencies and build output
+node_modules/
 dist/
-app/src-tauri/target-hyg/
+target/
+target-*/
+
+# Speech models used by the benchmark scripts
+.models/
+
+# Secrets and local settings
+.env*
+.claude/
+.vscode/
+.idea/

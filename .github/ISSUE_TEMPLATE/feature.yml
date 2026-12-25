@@ -1,0 +1,21 @@
+name: Feature idea
+description: Something Adsum should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: moment
+    attributes:
+      label: What were you trying to do?
+      description: Describe the moment you wanted this, rather than the feature itself.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What do you do today instead?

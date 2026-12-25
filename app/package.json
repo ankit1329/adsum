@@ -2,6 +2,8 @@
   "name": "adsum",
   "private": true,
   "version": "0.0.1",
+  "description": "A live desktop assistant for Windows",
+  "repository": { "type": "git", "url": "git+https://github.com/ankit1329/adsum.git" },
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -2,6 +2,8 @@
 name = "adsum"
 version = "0.0.1"
 edition = "2021"
+description = "A live desktop assistant for Windows"
+repository = "https://github.com/ankit1329/adsum"
 
 [lib]
 name = "adsum_lib"

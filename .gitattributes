@@ -1,0 +1,9 @@
+* text=auto
+*.png binary
+*.ico binary
+
+# Keep GitHub's language bar about the app
+brand/** linguist-documentation
+app/src-tauri/gen/** linguist-generated
+*.lock linguist-generated
+package-lock.json linguist-generated

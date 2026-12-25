@@ -144,6 +144,7 @@ The core is Rust: a native window for the orb, audio capture, speech recognition
 ## Roadmap
 
 - [ ] Signed installer and automatic updates
+- [ ] A choice of AI providers
 - [ ] Wake word
 - [ ] Spoken answers
 - [ ] Connectors: Jira, mail, Teams, GitHub

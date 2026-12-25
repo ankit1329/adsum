@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. Adsum is an early preview, so clear bug reports are worth as much as code.
+Thanks for helping. Adsum is an early preview built part-time, so clear bug reports are worth as much as code, and replies can take a while. Before writing a large change, open an issue so nobody wastes effort.
 
 ## Reporting a bug
 

@@ -30,7 +30,7 @@
 Adsum is a small orb that floats on your desktop. You switch on the senses you want, ask a question by typing or by voice, and get an answer based on what is being said and what is in front of you. When you are done, you switch them off.
 
 > [!NOTE]
-> Adsum is an early preview. It works day to day, but expect rough edges, and there is no installer yet: you build it from source. Please [report what breaks](https://github.com/ankit1329/adsum/issues/new/choose).
+> **This is an early preview, built part-time.** The main ideas work, but there are plenty of bugs still to iron out, and things will change. There is no installer yet: you build it from source. Updates come when time allows. [Tell me what breaks](https://github.com/ankit1329/adsum/issues/new/choose).
 
 ## What it does
 
@@ -137,6 +137,7 @@ The core is Rust: a native window for the orb, audio capture, speech recognition
 
 ## Known limits
 
+- Expect bugs. Some parts have had little real-world testing: long calls with the microphone and system audio on together, unplugging a headset mid-call, and speaker names in Teams.
 - Windows only.
 - Speech recognition is in English only.
 - Builds are not signed, so Windows SmartScreen will warn you.
@@ -155,7 +156,7 @@ The thinking behind the product is in [docs/vision.md](docs/vision.md). Changes 
 
 ## Contributing
 
-Bug reports are the most useful thing right now. See [CONTRIBUTING.md](CONTRIBUTING.md) to set up a development build, and [SECURITY.md](SECURITY.md) to report a vulnerability privately.
+Bug reports are the most useful thing right now. This is a part-time project, so replies can take a while. See [CONTRIBUTING.md](CONTRIBUTING.md) to set up a development build, and [SECURITY.md](SECURITY.md) to report a vulnerability privately.
 
 ## Credits
 

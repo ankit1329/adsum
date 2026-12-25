@@ -18,4 +18,4 @@ Include the version or commit, the steps to reproduce it, and what an attacker c
 
 ## Supported versions
 
-Adsum has no stable release yet. Fixes go to the `master` branch.
+Adsum is an early preview with no stable release. Fixes go to the `master` branch, and there is no guaranteed response time.
